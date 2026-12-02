@@ -103,7 +103,8 @@ def on_screen(serial: str) -> str:
 def locked(serial: str) -> bool:
     """The lock screen is up (after a restart Android also wants the PIN before anything opens)."""
     out = adb("-s", serial, "shell", "dumpsys", "window", "policy")
-    return "showingAndNotOccluded=true" in out
+    # "showing=" is the live one; "showingAndNotOccluded" can stay true after an unlock.
+    return any(line.strip() == "showing=true" for line in out.splitlines())
 
 
 def prepare(serial: str) -> None:
