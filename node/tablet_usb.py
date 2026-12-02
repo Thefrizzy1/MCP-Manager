@@ -100,7 +100,14 @@ def on_screen(serial: str) -> str:
     return line.split("/")[0].split()[-1] if "/" in line else ""
 
 
-def set_up(serial: str, mirror: bool, url: str) -> "subprocess.Popen | None":
+def locked(serial: str) -> bool:
+    """The lock screen is up (after a restart Android also wants the PIN before anything opens)."""
+    out = adb("-s", serial, "shell", "dumpsys", "window", "policy")
+    return "showingAndNotOccluded=true" in out
+
+
+def prepare(serial: str) -> None:
+    """Once per plug-in: the cable back to this computer, and the screen kept on."""
     adb("-s", serial, "reverse", f"tcp:{PORT}", f"tcp:{PORT}")
     # On while the cable is in, and a long timeout for when the cable's power drops for a moment.
     adb("-s", serial, "shell", "settings", "put", "global", "stay_on_while_plugged_in", "7")
@@ -108,6 +115,9 @@ def set_up(serial: str, mirror: bool, url: str) -> "subprocess.Popen | None":
     if not timeout.isdigit() or int(timeout) < 600000:
         adb("-s", serial, "shell", "settings", "put", "system", "screen_off_timeout", "600000")
     adb("-s", serial, "shell", "input", "keyevent", "KEYCODE_WAKEUP")
+
+
+def open_prompter(serial: str, url: str) -> None:
     # A cable that drops for a moment must not reload the page in the middle of a take.
     chrome = "package:com.android.chrome" in adb("-s", serial, "shell", "pm", "list", "packages", "com.android.chrome")
     if not (chrome and on_screen(serial) == "com.android.chrome"):
@@ -115,12 +125,13 @@ def set_up(serial: str, mirror: bool, url: str) -> "subprocess.Popen | None":
         adb("-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW",
             *(["-p", "com.android.chrome"] if chrome else []),
             "--es", "com.android.browser.application_id", "plutus-prompter", "-d", url)
-    if mirror and tool("scrcpy"):
-        env = {**os.environ, "ADB": tool("adb")}
-        return subprocess.Popen([tool("scrcpy"), "-s", serial, "--stay-awake", "--keyboard=uhid", "--no-audio",
-                                 "--window-title", "Teleprompter tablet"],
-                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return None
+
+
+def mirror_window(serial: str) -> subprocess.Popen:
+    env = {**os.environ, "ADB": tool("adb")}
+    return subprocess.Popen([tool("scrcpy"), "-s", serial, "--stay-awake", "--keyboard=uhid", "--no-audio",
+                             "--window-title", "Teleprompter tablet"],
+                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def run(plutus: str, mirror: bool, over_usb: bool = False) -> None:
@@ -129,7 +140,7 @@ def run(plutus: str, mirror: bool, over_usb: bool = False) -> None:
     url = f"http://localhost:{PORT}/app#/prompter" if over_usb else f"http://{plutus}/app#/prompter"
     server = socket.create_server(("127.0.0.1", PORT))
     threading.Thread(target=serve, args=(server, host, int(port)), daemon=True).start()
-    here: dict[str, "subprocess.Popen | None"] = {}
+    here: dict[str, dict] = {}
     said = ""
     while True:
         if not tool("adb"):
@@ -139,9 +150,23 @@ def run(plutus: str, mirror: bool, over_usb: bool = False) -> None:
             for serial in [s for s in here if s not in ready]:
                 here.pop(serial)
             for serial in ready:
-                if serial not in here:           # once per plug-in: a window you close stays closed
-                    here[serial] = set_up(serial, mirror, url)
-            say = (f"tablet connected ({len(here)})" if here else
+                st = here.get(serial)
+                if st is None:
+                    prepare(serial)
+                    st = here[serial] = {"opened": False, "window": None}
+                # Opened as soon as the tablet is unlocked: a locked one would just drop it.
+                if not st["opened"] and not locked(serial):
+                    open_prompter(serial, url)
+                    st["opened"] = True
+                if mirror and tool("scrcpy"):
+                    w = st["window"]
+                    # A window closed by hand (exit 0) stays closed; one that crashed or lost the tablet comes back.
+                    if (w is None or (w.poll() is not None and w.returncode != 0)) \
+                            and time.time() - st.get("tried", 0) > 30:
+                        st["window"], st["tried"] = mirror_window(serial), time.time()
+            locked_now = [s for s in here if not here[s]["opened"]]
+            say = ("unlock the tablet (PIN) and the prompter opens" if locked_now else
+                   f"tablet connected ({len(here)})" if here else
                    "allow USB debugging on the tablet's screen" if waiting else "no tablet plugged in")
         if say != said:
             print(say, flush=True)
