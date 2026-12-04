@@ -2,7 +2,7 @@
  *  where busy agents stand, and a lounge at the bottom where idle agents wait.
  *  Robots are one flat list keyed by agent id, so the same element walks between spots. */
 import { useEffect, useState } from 'react'
-import { PixelLaptop, PixelRobot, PixelServer, WORKER_RAMP } from '@/components/PixelArt'
+import { PixelLaptop, PixelNas, PixelRobot, PixelServer, PixelTower, WORKER_RAMP } from '@/components/PixelArt'
 import { ActivityBadge, ActivityIcon, ServiceMark, SERVICE_NAME, activityOf } from './activity'
 import { ago } from '@/lib/format'
 import type { Activity, Data, Machine, Specs, Worker } from './types'
@@ -77,6 +77,10 @@ function MachineBlock({ m, cx, working, onOpen }: { m: Machine; cx: number; work
       <rect x={cx - COL / 2 + 10} y={6} width={COL - 20} height={MACH_H - 8} rx={10} fill="transparent" />
       {m.form === 'laptop' ? (
         <PixelLaptop x={cx - 48} y={22} on={m.online} busy={working} />
+      ) : m.form === 'nas' ? (
+        <PixelNas x={cx - 48} y={22} on={m.online} busy={working} />
+      ) : m.form === 'tower' ? (
+        <PixelTower x={cx - 48} y={22} on={m.online} busy={working} />
       ) : (
         <PixelServer x={cx - 48} y={22} on={m.online} busy={working} fans={s.gpu ? 2 : 1} />
       )}

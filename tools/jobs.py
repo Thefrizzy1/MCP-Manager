@@ -323,7 +323,7 @@ def register_job_tools(mcp: FastMCP, *, allow: "set[str] | None" = None):
         name: str = Field(default="", description="Display name (first report or to rename)")
         role: str = Field(default="", description="What the machine is for, one sentence")
         can_json: str = Field(default="", description="JSON list of what it can do, when describing the machine", max_length=2000)
-        form: str = Field(default="", description="How to draw it: server or laptop")
+        form: str = Field(default="", description="How to draw it: server, laptop, nas or tower")
 
     @mcp.tool(name="machine_report", annotations={"readOnlyHint": False, "destructiveHint": False})
     async def machine_report(params: MachineInput) -> str:

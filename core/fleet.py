@@ -145,7 +145,7 @@ def _load(root: Path) -> dict:
     return data
 
 
-FORMS = ("server", "laptop")
+FORMS = ("server", "laptop", "nas", "tower")
 
 
 def register_machine(root: Path, machine_id: str, name: str = "", role: str = "",
@@ -163,7 +163,7 @@ def register_machine(root: Path, machine_id: str, name: str = "", role: str = ""
     if can is not None:
         row["can"] = [str(c)[:120] for c in can][:12]
     if form in FORMS:
-        row["form"] = form                       # how it is drawn: a rack unit or a laptop
+        row["form"] = form                       # how it is drawn: rack unit, laptop, NAS with drive bays, or a tower PC
     row.setdefault("name", mid)
     data["machines"][mid] = row
     write_json(_path(root), data)

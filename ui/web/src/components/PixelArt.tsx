@@ -138,3 +138,62 @@ export const PixelLaptop = memo(function PixelLaptop({ x, y, on, busy }: { x: nu
     </g>
   )
 })
+
+type BoxProps = { x: number; y: number; on: boolean; busy: boolean }
+const CASE = '#444441'
+const PANEL = '#5F5E5A'
+
+/** A NAS: four drive bays side by side, each with its own activity light. */
+export const PixelNas = memo(function PixelNas({ x, y, on, busy }: BoxProps) {
+  return (
+    <g shapeRendering="crispEdges" opacity={on ? 1 : 0.6}>
+      <rect x={x + 6} y={y + 6} width={84} height={60} fill={CASE} />
+      <rect x={x + 6} y={y + 66} width={84} height={6} fill="#2C2C2A" />
+      {[0, 1, 2, 3].map((i) => {
+        const bx = x + 12 + i * 19
+        return (
+          <g key={i}>
+            <rect x={bx} y={y + 12} width={15} height={42} fill={PANEL} />
+            {[18, 24, 30, 36].map((dy) => (
+              <rect key={dy} x={bx + 3} y={y + dy} width={9} height={3} fill={CASE} />
+            ))}
+            <rect x={bx + 3} y={y + 45} width={9} height={3} fill={on ? '#888780' : '#B4B2A9'} />
+            <rect x={bx + 6} y={y + 57} width={3} height={3} fill={on ? '#5DCAA5' : PANEL}
+              className={on ? 'px-led on' : undefined} style={on ? { animationDelay: `${i * (busy ? 0.11 : 0.37)}s` } : undefined} />
+          </g>
+        )
+      })}
+    </g>
+  )
+})
+
+/** A tower PC: tall case, glass side with a lit fan and graphics card, power light. */
+export const PixelTower = memo(function PixelTower({ x, y, on, busy }: BoxProps) {
+  const fx = x + 54
+  const fy = y + 24
+  return (
+    <g shapeRendering="crispEdges" opacity={on ? 1 : 0.6}>
+      <rect x={x + 24} y={y} width={48} height={72} fill={CASE} />
+      <rect x={x + 24} y={y + 72} width={12} height={3} fill="#2C2C2A" />
+      <rect x={x + 60} y={y + 72} width={12} height={3} fill="#2C2C2A" />
+      {/* front strip: power light and ports */}
+      <rect x={x + 27} y={y + 6} width={6} height={60} fill={PANEL} />
+      <rect x={x + 28.5} y={y + 9} width={3} height={3} fill={on ? '#5DCAA5' : CASE} className={on ? 'px-led on' : undefined} />
+      <rect x={x + 28.5} y={y + 18} width={3} height={6} fill={CASE} />
+      {/* glass side */}
+      <rect x={x + 36} y={y + 6} width={33} height={60} fill={on ? '#1E2A3A' : '#2C2C2A'} />
+      <g shapeRendering="auto">
+        <circle cx={fx} cy={fy} r={11} fill={CASE} />
+        <g className={`px-fan${on ? (busy ? ' busy' : ' on') : ''}`}>
+          {[20, 110].map((a) => (
+            <rect key={a} x={fx - 9} y={fy - 2} width={18} height={4} fill={on ? '#85B7EB' : '#888780'} transform={`rotate(${a} ${fx} ${fy})`} />
+          ))}
+        </g>
+      </g>
+      {/* graphics card */}
+      <rect x={x + 39} y={y + 42} width={27} height={9} fill={PANEL} />
+      <rect x={x + 39} y={y + 51} width={27} height={3} fill={on ? (busy ? '#EF9F27' : '#5DCAA5') : CASE} className={on && busy ? 'px-led on' : undefined} />
+      <rect x={x + 39} y={y + 60} width={27} height={3} fill={PANEL} />
+    </g>
+  )
+})

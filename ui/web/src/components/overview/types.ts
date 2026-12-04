@@ -34,7 +34,7 @@ export interface Machine {
   doing?: string
   next?: string
   schedule?: Schedule
-  form?: 'server' | 'laptop'
+  form?: 'server' | 'laptop' | 'nas' | 'tower'
   specs?: Specs
 }
 
