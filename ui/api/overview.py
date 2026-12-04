@@ -6,7 +6,7 @@ import asyncio
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
-from core import calendar_feed, fleet, jobs, lab_board, studio
+from core import calendar_feed, fleet, jobs, lab_board, node_jobs, studio
 from core import trend_radar as tr
 from tools.jobs import sync_uploads
 from ui.api.deps import verify_auth
@@ -17,12 +17,13 @@ router = APIRouter(dependencies=[Depends(verify_auth)])
 public_router = APIRouter()
 
 
-def _live_workers() -> dict[str, dict]:
+def _live_workers(lab: dict | None = None) -> dict[str, dict]:
     live: dict[str, dict] = {}
     hb = lab_board.heartbeat(ROOT)
     if hb.get("ts"):
-        testing = any(m.get("status") == "testing" for m in lab_board.entries(ROOT).values())
-        queued = sum(1 for m in lab_board.entries(ROOT).values() if m.get("status") == "queued")
+        lab = lab_board.entries(ROOT) if lab is None else lab
+        testing = any(m.get("status") == "testing" for m in lab.values())
+        queued = sum(1 for m in lab.values() if m.get("status") == "queued")
         live["workflow_maker"] = {"text": hb.get("text", ""), "ts": hb["ts"], "busy": testing,
                                   "next": f"{queued} model(s) queued" if queued else ""}
     try:
@@ -39,23 +40,85 @@ def _live_workers() -> dict[str, dict]:
     return live
 
 
+def _collect_events(lab: dict | None = None) -> list[dict]:
+    """Blocking (network mount, files): call it from a worker thread."""
+    board = jobs.list_jobs(ROOT)
+    return calendar_feed.collect(ROOT, board["jobs"], jobs.load_uploads(ROOT)["videos"],
+                                 lab_board.entries(ROOT) if lab is None else lab)
+
+
 async def _events() -> list[dict]:
     await sync_uploads(ROOT)          # no-op while the stored list is fresh
-    board = await asyncio.to_thread(jobs.list_jobs, ROOT)
-    return calendar_feed.collect(ROOT, board["jobs"], jobs.load_uploads(ROOT)["videos"],
-                                 lab_board.entries(ROOT))
+    return await asyncio.to_thread(_collect_events)
 
 
-@router.get("/api/v1/overview")
-async def api_v1_overview():
-    events = await _events()
+# kind of node job -> (kind, service, label) of what the machine is doing meanwhile
+_NODE_ACTIVITY = {
+    "comfy_test": ("test", "comfyui", "Testing a workflow"),
+    "render_html": ("render", "", "Rendering a thumbnail"),
+    "wake": ("work", "", "Waking a machine"),
+    "screen_record": ("record", "obs", "Recording the screen"),
+}
+
+
+def _node_activity(kind: str) -> dict:
+    hit = _NODE_ACTIVITY.get(kind)
+    if not hit and "record" in kind:
+        hit = _NODE_ACTIVITY["screen_record"]
+    if not hit and "render" in kind:
+        hit = ("render", "", "Rendering")
+    return studio.clean_activity(*(hit or ("work", "", kind.replace("_", " ").capitalize())))
+
+
+def _machine_activities(machine_ids: list[str], running: list[dict], now: float | None = None) -> dict[str, dict]:
+    """What each machine's node is doing, from the node jobs that are running.
+
+    A node may be registered under its own name (the render node of a machine):
+    such a job counts for the machine whose id starts with the same word.
+    """
+    import time
+    now = now or time.time()
+    out: dict[str, dict] = {}
+    for j in running:
+        if j.get("status") != "running" or now - j.get("started", 0) > node_jobs.STALE_AFTER:
+            continue
+        name = str(j.get("machine", ""))
+        mid = name if name in machine_ids else next(
+            (m for m in machine_ids if m.split("-")[0] == name.split("-")[0]), "")
+        if mid:
+            out[mid] = _node_activity(str(j.get("kind", "")))
+    return out
+
+
+def _with_activity(workers: list[dict], states: dict[str, dict]) -> list[dict]:
+    for w in workers:
+        w["activity"] = studio.current_activity(w["id"], states.get(w["id"]), bool(w.get("busy")), w.get("text", ""))
+    return workers
+
+
+def _overview() -> dict:
+    """The whole answer. Blocking (mount, files, SQLite), so it runs in a worker thread."""
+    lab = lab_board.entries(ROOT)
+    events = _collect_events(lab)
+    states = studio.agent_states(ROOT)
+    yt = jobs.youtube_root()
+    machines = fleet.machines(ROOT, str(yt) if yt.is_dir() else "/")
+    doing = _machine_activities([m["id"] for m in machines], node_jobs.jobs(ROOT, status="running"))
+    for m in machines:
+        m["activity"] = doing.get(m["id"])
     return {
-        "machines": fleet.machines(ROOT, str(jobs.youtube_root()) if jobs.youtube_root().is_dir() else "/"),
-        "workers": fleet.workers(ROOT, _live_workers(), studio.agent_states(ROOT)),
+        "machines": machines,
+        "workers": _with_activity(fleet.workers(ROOT, _live_workers(lab), states), states),
         "models": list(fleet.MODELS),
         "calendar": {"path": f"/calendar/{calendar_feed.token(ROOT)}.ics", "events": len(events),
                      "upcoming": [e for e in events if e["date"] >= _today()][:12]},
     }
+
+
+@router.get("/api/v1/overview")
+async def api_v1_overview():
+    await sync_uploads(ROOT)          # no-op while the stored list is fresh
+    return await asyncio.to_thread(_overview)
 
 
 def _today() -> str:

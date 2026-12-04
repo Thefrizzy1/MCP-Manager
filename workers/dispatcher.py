@@ -26,7 +26,8 @@ _spec = importlib.util.spec_from_file_location("lab", HERE.parent / "lab" / "lab
 lab = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(lab)
 
-COMMON = "jobs_get jobs_board jobs_read_doc jobs_write_doc library_list library_read studio_tasks studio_thread".split()
+COMMON = ("jobs_get jobs_board jobs_read_doc jobs_write_doc library_list library_read studio_tasks studio_thread "
+          "worker_report").split()
 WEB = "web_search web_fetch web_read exa_search".split()
 TOOLS = {
     "manager": COMMON + "studio_delegate jobs_update calendar_add_event calendar_events lab_list".split(),
@@ -57,10 +58,17 @@ ASK = {
 }
 
 
+# Shown on the Overview page: lets the owner see what an agent is on right now.
+NOW_LINE = ("- When you switch to a different kind of work, call `worker_report` once (worker `{agent}`, a few words "
+            "as `text`, `activity` = email, research, write, edit, thumbnail, render, test, publish, plan, review "
+            "or shorts, and `service` = youtube, github, huggingface, comfyui, davinci or web when one is in use). "
+            "It costs nothing; do not report more often than that.")
+
+
 def build_prompt(task: dict) -> str:
     brief = (HERE / "agents" / f"{task['agent']}.md").read_text()
     shared = (HERE / "agents" / "_shared.md").read_text()
-    parts = [brief, shared, "## This task", ASK[task["kind"]],
+    parts = [brief, shared, NOW_LINE.format(agent=task["agent"]), "## This task", ASK[task["kind"]],
              f"- Video (job id): `{task['job']}`" if task["job"] != "channel" else "- About: the whole channel, no single video",
              f"- Task id: {task['id']} · today is {dt.date.today().isoformat()}"]
     if task.get("instruction"):

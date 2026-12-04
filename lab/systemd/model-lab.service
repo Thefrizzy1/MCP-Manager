@@ -10,5 +10,7 @@ WorkingDirectory=/srv/lab/plutus/lab
 # one, PLUTUS_MCP_TOKEN. Root-owned, mode 600. The model never sees either.
 EnvironmentFile=/etc/model-lab.env
 ExecStart=/usr/bin/python3 /srv/lab/plutus/lab/lab.py nightly
-TimeoutStartSec=5h
+# Longer than the night (night_hours) plus one full model, so the runner's own
+# deadline is the only clock, and shorter than a day so a hung run ends before the next one.
+TimeoutStartSec=20h
 Nice=5

@@ -169,3 +169,66 @@ def test_render_pages_get_their_pictures_inlined_and_stay_inside_the_folders(tmp
 
 async def _noop():
     return None
+
+
+def test_an_agent_can_say_what_it_is_doing_and_it_ends_with_the_work(tmp_path, monkeypatch):
+    S.add_task(tmp_path, "20261119_Video", "research")
+    t = S.next_task(tmp_path, ["researcher"], "gpu-server")
+    st = S.agent_states(tmp_path)["researcher"]
+    assert "activity" not in st
+    assert S.current_activity("researcher", st, True) == {"kind": "research", "label": "Researching", "service": "web"}
+    assert S.set_activity(tmp_path, "researcher", "Research", "YouTube", "Watching videos")["service"] == "youtube"
+    st = S.agent_states(tmp_path)["researcher"]
+    assert S.current_activity("researcher", st, True) == {"kind": "research", "label": "Watching videos", "service": "youtube"}
+    assert S.current_activity("researcher", st, False) is None                     # idle: nothing to show
+    real = S.time.time
+    monkeypatch.setattr(S.time, "time", lambda: real() + S.ACTIVITY_TTL + 5)        # no update for ten minutes
+    assert "activity" not in S.agent_states(tmp_path)["researcher"]
+    monkeypatch.setattr(S.time, "time", real)
+    S.set_activity(tmp_path, "researcher", "juggling", "fax")                       # unknown words never fail
+    assert S.agent_states(tmp_path)["researcher"]["activity"] == {"kind": "work", "label": "Working", "service": ""}
+    S.finish_task(tmp_path, t["id"], "done", "saved")
+    assert "activity" not in S.agent_states(tmp_path)["researcher"]
+
+
+def test_what_an_agent_does_is_derived_from_who_it_is_and_its_task():
+    kind = lambda agent, run="", text="": (lambda a: (a["kind"], a["service"]))(S.derive_activity(agent, run, text))
+    assert kind("manager", "round") == ("email", "proton")                         # the mail round
+    assert kind("manager", "chat") == ("plan", "") and kind("manager", "intake") == ("plan", "")
+    assert kind("researcher", "research") == ("research", "web")
+    assert kind("researcher", "round", "Reading transcripts") == ("research", "youtube")
+    assert kind("researcher", "round", "Checking the jobs board") == ("research", "web")   # "jobs" is not OBS
+    assert kind("writer", "script") == ("write", "") and kind("editor", "edit_plan") == ("edit", "davinci")
+    assert kind("thumbnail", "thumbnail") == ("thumbnail", "") and kind("shorts", "shorts")[0] == "shorts"
+    assert kind("publisher", "upload_pack") == ("publish", "youtube")
+    assert kind("workflow_maker") == ("test", "comfyui") and kind("someone_new") == ("work", "")
+    assert all(S.derive_activity(a, k)["label"] for k, a in S.KIND_AGENT.items())
+    # a task's own sentence is not a hint: only what a round reports is read
+    st = {"now": {"kind": "script", "task_id": 3, "text": "reading mail"}}
+    assert S.current_activity("writer", st, True)["kind"] == "write"
+
+
+def test_worker_report_takes_an_activity_and_leaves_a_running_task_alone(tmp_path, monkeypatch):
+    import asyncio
+    from mcp.server.fastmcp import FastMCP
+    from tools import jobs as tool_mod
+    monkeypatch.setattr(tool_mod, "_ROOT", tmp_path)
+    m = FastMCP("t")
+    tool_mod.register_job_tools(m)
+    call = lambda args: asyncio.run(m.call_tool("worker_report", {"params": args}))
+    text = lambda r: (r[0] if isinstance(r, tuple) else r)[0].text
+    # a round: opens a run, carries the activity, and "done" clears both
+    assert text(call({"worker": "manager", "text": "Reading sponsor mail", "activity": "email", "service": "proton"})).startswith("✓")
+    st = S.agent_states(tmp_path)["manager"]
+    assert st["now"]["kind"] == "round" and st["activity"] == {"kind": "email", "label": "Reading sponsor mail", "service": "proton"}
+    call({"worker": "manager", "text": "3 dates set", "busy": False})
+    st = S.agent_states(tmp_path)["manager"]
+    assert "now" not in st and "activity" not in st
+    # an agent on a task: no second run, the task run stays open, the activity shows
+    S.add_task(tmp_path, "v", "script")
+    S.next_task(tmp_path, ["writer"], "gpu-server")
+    call({"worker": "writer", "text": "Checking the source video", "activity": "research", "service": "youtube"})
+    assert len(S.runs(tmp_path, "writer")) == 1 and S.agent_states(tmp_path)["writer"]["activity"]["kind"] == "research"
+    from core import fleet
+    assert not {w["id"]: w for w in fleet.workers(tmp_path)}["writer"]["busy"]      # not left busy once the task ends
+    assert text(call({"worker": "intern", "text": "hi"})).startswith("Error")

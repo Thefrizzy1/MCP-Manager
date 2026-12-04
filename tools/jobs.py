@@ -6,6 +6,7 @@ session find out where every video stands without being told in chat, and record
 the facts files cannot show: a stage finished, a publish URL, a deadline, and
 what work was done (which feeds the morning page).
 """
+import asyncio
 import time
 from pathlib import Path
 from typing import Optional
@@ -38,7 +39,8 @@ async def sync_uploads(root: Path = _ROOT, *, force: bool = False) -> dict:
     if not channel:
         return cur
     try:
-        data = await collect_channel(channel, max_videos=60, max_shorts=0)
+        # Shorts too: a Short has its own folder, and without them it could only match a long video.
+        data = await collect_channel(channel, max_videos=60, max_shorts=40)
     except Exception:
         return cur
     return jobs.save_uploads(root, channel, data.get("uploads") or [])
@@ -75,7 +77,7 @@ def register_job_tools(mcp: FastMCP, *, allow: "set[str] | None" = None):
         Call this first when asked what is being worked on.
         """
         await sync_uploads()
-        data = jobs.list_jobs(_ROOT)
+        data = await asyncio.to_thread(jobs.list_jobs, _ROOT)
         if not data["mounted"]:
             return f"Error: the YouTube folder is not mounted at {data['root']} (set YOUTUBE_ROOT)."
         rows = [j for j in data["jobs"] if params.include_archived or not j["archived"]]
@@ -94,7 +96,7 @@ def register_job_tools(mcp: FastMCP, *, allow: "set[str] | None" = None):
     @mcp.tool(name="jobs_get", annotations={"readOnlyHint": True})
     async def jobs_get(params: JobInput) -> str:
         """One job in full: every stage with its evidence, key files, notes and a folder listing."""
-        j = jobs.get_job(_ROOT, params.job)
+        j = await asyncio.to_thread(jobs.get_job, _ROOT, params.job)
         if not j:
             return f"Error: no job folder named {params.job!r}. Use jobs_board for ids."
         out = [f"## {j['title']}", f"- id: `{j['id']}`", f"- at stage: **{j['current']}**",
@@ -108,7 +110,7 @@ def register_job_tools(mcp: FastMCP, *, allow: "set[str] | None" = None):
             ev = ", ".join(s["evidence"]) or "no files"
             out.append(f"- {_SYM[s['status']]} {s['label']}: {s['status']}"
                        f"{' (set by hand)' if s['manual'] else ''} — {ev}")
-        files = jobs.list_folder(params.job, params.folder) or []
+        files = await asyncio.to_thread(jobs.list_folder, params.job, params.folder) or []
         out += ["", f"### Files in /{params.folder}"] + [
             f"- {'📁' if f['dir'] else '📄'} {f['rel']}" for f in files[:120]]
         acts = jobs.recent_activity(_ROOT, job_id=params.job, limit=10)
@@ -355,14 +357,31 @@ def register_job_tools(mcp: FastMCP, *, allow: "set[str] | None" = None):
         text: str = Field(..., description="What it is doing or just finished, one sentence", max_length=300)
         busy: bool = Field(default=True, description="true while working, false when reporting it is done")
         machine: str = Field(default="", description="Machine it is working on")
+        activity: str = Field(default="", max_length=20, description=(
+            "Optional, what kind of thing it is doing right now: email, research, write, edit, thumbnail, "
+            "render, record, test, publish, plan, review, shorts or work. Pass it again when it changes."))
+        service: str = Field(default="", max_length=20, description=(
+            "Optional, the outside thing in use: proton, youtube, github, huggingface, comfyui, davinci, obs or web"))
 
     @mcp.tool(name="worker_report", annotations={"readOnlyHint": False, "destructiveHint": False})
     async def worker_report(params: WorkerInput) -> str:
-        """A worker says what it is working on, for the Overview page."""
+        """A worker says what it is working on, for the Overview page.
+
+        ``activity`` (and ``service``) is a cheap way to show what is happening
+        right now, e.g. activity ``email`` + service ``proton`` while reading
+        mail. It is forgotten when the work ends or after ten minutes.
+        """
+        from core import studio
         try:
-            fleet.report_worker(_ROOT, params.worker, params.text, params.busy)
-            from core import studio
-            studio.mark_round(_ROOT, params.worker, params.busy, params.text, params.machine)
+            if params.worker not in fleet.WORKERS:
+                raise KeyError(f"unknown worker {params.worker!r}; one of {', '.join(fleet.WORKERS)}")
+            on_task = (studio.agent_states(_ROOT).get(params.worker, {}).get("now") or {}).get("task_id")
+            if not on_task:               # a task has its own run and ends by itself: only rounds are tracked here
+                fleet.report_worker(_ROOT, params.worker, params.text, params.busy)
+                studio.mark_round(_ROOT, params.worker, params.busy, params.text, params.machine)
+            if params.busy and params.activity:
+                studio.set_activity(_ROOT, params.worker, params.activity, params.service,
+                                    params.text if len(params.text) <= 40 else "")
         except KeyError as e:
             return f"Error: {e}"
         return "✓ Noted."

@@ -1,5 +1,7 @@
 /** Pixel-art workers and machines for the Overview. Everything is plain SVG rects. */
 
+import { memo } from 'react'
+
 const BASE = [
   '....DD........', '....DD........', '..BBBBBB......', '..BEBBEB......', '..BBBBBB......', '..BDDDDB......',
   '..BBBBBB......', '.BBBBBBBB.....', '.BBBDDBBB.....', '.BBBBBBBB.....', '..BB..BB......', '..DD..DD......',
@@ -32,7 +34,7 @@ export const WORKER_RAMP: Record<string, [string, string, string]> = {
 }
 const GRAY: [string, string, string] = ['#888780', '#444441', '#B4B2A9']
 
-export function PixelRobot({ kind, x, y, px, active, busy }: { kind: string; x: number; y: number; px: number; active: boolean; busy: boolean }) {
+export const PixelRobot = memo(function PixelRobot({ kind, x, y, px, active, busy }: { kind: string; x: number; y: number; px: number; active: boolean; busy: boolean }) {
   const c = active ? (WORKER_RAMP[kind] ?? GRAY) : GRAY
   const rows = BASE.map((r) => r.split(''))
   for (const [row, col, str] of PROPS[kind] ?? []) str.split('').forEach((ch, k) => ch !== '.' && (rows[row][col + k] = ch))
@@ -48,7 +50,7 @@ export function PixelRobot({ kind, x, y, px, active, busy }: { kind: string; x: 
       )}
     </g>
   )
-}
+})
 
 const SERVER = [
   'DDDDDDDDDDDDDDDD', 'DBBBBBBBBBBBBBBD', 'DBLBLBBBBBBBBBBD', 'DBBBBBBBBBBBBBBD', 'DBSSSSSBBBBBBBBD', 'DBBBBBBBBBBBBBBD',
@@ -57,7 +59,7 @@ const SERVER = [
 
 /** A little rack unit. On: LEDs blink and the fans turn (faster while working).
  *  Off: grey, still, with dust on top and a cobweb in the corner. */
-export function PixelServer({ x, y, on, busy, fans }: { x: number; y: number; on: boolean; busy: boolean; fans: number }) {
+export const PixelServer = memo(function PixelServer({ x, y, on, busy, fans }: { x: number; y: number; on: boolean; busy: boolean; fans: number }) {
   const s = 6
   return (
     <g shapeRendering="crispEdges" opacity={on ? 1 : 0.6}>
@@ -98,7 +100,7 @@ export function PixelServer({ x, y, on, busy, fans }: { x: number; y: number; on
       )}
     </g>
   )
-}
+})
 
 const LAPTOP_OPEN = [
   '..DDDDDDDDDDDD..', '..DSSSSSSSSSSD..', '..DSSSSSSSSSSD..', '..DSSSSSSSSSSD..', '..DSSSSSSSSSSD..', '..DSSSSSSSSSSD..',
@@ -110,7 +112,7 @@ const LAPTOP_CLOSED = [
 ]
 
 /** A laptop: lid open with a lit screen when it is on, lid shut when it is off. */
-export function PixelLaptop({ x, y, on, busy }: { x: number; y: number; on: boolean; busy: boolean }) {
+export const PixelLaptop = memo(function PixelLaptop({ x, y, on, busy }: { x: number; y: number; on: boolean; busy: boolean }) {
   const s = 6
   const rows = on ? LAPTOP_OPEN : LAPTOP_CLOSED
   return (
@@ -135,4 +137,4 @@ export function PixelLaptop({ x, y, on, busy }: { x: number; y: number; on: bool
       )}
     </g>
   )
-}
+})

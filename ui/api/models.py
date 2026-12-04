@@ -137,7 +137,7 @@ async def api_v1_models_to_video(body: PublishBody):
         raise HTTPException(404, "No such model on the lab's list")
     if row.get("status") not in ("built", "published"):
         raise HTTPException(409, "The workflow is not tested yet")
-    if row.get("video") and jobs.job_folder(row["video"]):
+    if row.get("video") and await asyncio.to_thread(jobs.job_folder, row["video"]):
         return {"job": row["video"], "created": False}
     idea = video_brief(row)
     name = row.get("name") or slug

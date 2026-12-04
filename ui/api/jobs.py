@@ -33,7 +33,7 @@ async def api_v1_jobs(request: Request):
     data = await asyncio.to_thread(jobs.list_jobs, ROOT, force=force)
     data["activity"] = jobs.recent_activity(ROOT, limit=30)
     # What makes sense next on each video, and the work agents have in hand for it.
-    by_job = studio.by_job(ROOT)
+    by_job = await asyncio.to_thread(studio.by_job, ROOT)
     data["jobs"] = [dict(j, actions=studio.actions(j, by_job.get(j["id"], [])),
                          tasks=[{k: t[k] for k in ("id", "kind", "agent", "status", "reason")} | {
                              "blocked": t.get("blocked", False)}
@@ -82,6 +82,7 @@ class JobUpdate(BaseModel):
     publish_url: str | None = Field(default=None, max_length=500)
     thumbnail: str | None = Field(default=None, max_length=500)
     publish_match: bool | None = None    # false = the matched upload is the wrong video
+    publish_pin: str | None = Field(default=None, max_length=200)   # video id/URL, 'none', '' = automatic
     label: str | None = Field(default=None, max_length=40)   # label id, '' = none
 
 
@@ -109,3 +110,22 @@ async def api_v1_job_update(body: JobUpdate):
         raise HTTPException(404, str(e))
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+class MatchBody(BaseModel):
+    job: str = Field(..., min_length=1, max_length=300)
+    # A YouTube video id or URL pins that upload to the job; "none" says no
+    # upload belongs to it; "" (or "auto") goes back to automatic matching.
+    video: str = Field(default="", max_length=200)
+
+
+@router.post("/api/v1/jobs/match")
+async def api_v1_job_match(body: MatchBody):
+    """Pin the upload that belongs to a job, unlink a wrong one, or clear the pin."""
+    try:
+        job = await asyncio.to_thread(jobs.update_job, ROOT, body.job, {"publish_pin": body.video})
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "job": job}

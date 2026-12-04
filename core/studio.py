@@ -15,6 +15,7 @@ can do, runs the session and reports back. Nothing here starts a session itself.
 """
 from __future__ import annotations
 
+import re
 import sqlite3
 import threading
 import time
@@ -50,6 +51,9 @@ CREATE TABLE IF NOT EXISTS runs (
   job TEXT NOT NULL DEFAULT '', started INTEGER NOT NULL, finished INTEGER NOT NULL DEFAULT 0,
   ok INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL DEFAULT '', task_id INTEGER);
 CREATE INDEX IF NOT EXISTS runs_agent ON runs(agent, id);
+CREATE TABLE IF NOT EXISTS activity (
+  agent TEXT PRIMARY KEY, kind TEXT NOT NULL, service TEXT NOT NULL DEFAULT '',
+  label TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL);
 """
 
 
@@ -130,6 +134,7 @@ def finish_task(root: Path, task_id: int, status: str, result: str = "", reason:
         con.execute("UPDATE runs SET finished=?, ok=?, text=? WHERE task_id=? AND finished=0",
                     (now, 1 if status in ("done", "not_required") else 0,
                      ("paused: " + reason if back else (result or reason))[:400], task_id))
+        con.execute("DELETE FROM activity WHERE agent=?", (t["agent"],))
         return _row(con.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
 
 
@@ -167,9 +172,22 @@ def tasks(root: Path, job: str = "", open_only: bool = False, limit: int = 300) 
 
 
 def by_job(root: Path) -> dict[str, list[dict]]:
-    """Recent tasks grouped by video: what the board needs to show work and skips."""
+    """Recent tasks grouped by video: what the board needs to show work and skips.
+
+    Only the short columns: the instruction and result texts are not read.
+    """
     out: dict[str, list[dict]] = {}
-    for t in tasks(root, limit=1500):
+    with _LOCK, _connect(root) as con:
+        rows = con.execute(
+            "SELECT t.id, t.job, t.kind, t.agent, t.status, t.reason, t.after, d.status AS dep "
+            "FROM (SELECT id, job, kind, agent, status, reason, after FROM tasks ORDER BY id DESC LIMIT 1500) t "
+            "LEFT JOIN tasks d ON d.id = t.after ORDER BY t.id DESC").fetchall()
+    for r in rows:
+        t = dict(r)
+        dep = t.pop("dep")
+        queued = t["status"] == "queued"
+        t["blocked"] = bool(queued and dep in ("failed", "cancelled"))
+        t["waiting"] = bool(queued and dep in OPEN)
         out.setdefault(t["job"], []).append(t)
     return out
 
@@ -206,19 +224,25 @@ def end_run(root: Path, run_id: int, ok: bool, text: str = "") -> None:
 
 def mark_round(root: Path, agent: str, busy: bool, text: str = "", machine: str = "") -> None:
     """A scheduled round reporting in: the first busy report opens a run, the
-    report that it is done closes it. Gives rounds a place on the agent's timeline."""
+    report that it is done closes it. Gives rounds a place on the agent's timeline.
+    An agent that is on a task already has its run: a report from it opens nothing."""
     now = int(time.time())
     with _LOCK, _connect(root) as con:
         cur = con.execute("SELECT id FROM runs WHERE agent=? AND finished=0 AND task_id IS NULL ORDER BY id DESC LIMIT 1",
                           (agent,)).fetchone()
         if busy and not cur:
-            con.execute("INSERT INTO runs(agent,machine,kind,job,started,text) VALUES(?,?,?,?,?,?)",
-                        (agent, machine, "round", "", now, text[:400]))
+            on_task = con.execute("SELECT 1 FROM runs WHERE agent=? AND finished=0 AND task_id IS NOT NULL AND started>?",
+                                  (agent, now - 4 * 3600)).fetchone()
+            if not on_task:
+                con.execute("INSERT INTO runs(agent,machine,kind,job,started,text) VALUES(?,?,?,?,?,?)",
+                            (agent, machine, "round", "", now, text[:400]))
         elif busy and cur:
             con.execute("UPDATE runs SET text=? WHERE id=?", (text[:400], cur["id"]))
         elif cur:
             con.execute("UPDATE runs SET finished=?, ok=?, text=? WHERE id=?",
                         (now, 0 if text.lower().startswith(("paused", "shift ended without")) else 1, text[:400], cur["id"]))
+        if not busy:
+            con.execute("DELETE FROM activity WHERE agent=?", (agent,))
 
 
 def runs(root: Path, agent: str = "", limit: int = 40) -> list[dict]:
@@ -231,7 +255,8 @@ def runs(root: Path, agent: str = "", limit: int = 40) -> list[dict]:
 
 
 def agent_states(root: Path, stale_after: int = 4 * 3600) -> dict[str, dict]:
-    """Per agent: what it is running now (and where), its queue, and its last finished run."""
+    """Per agent: what it is running now (and where), its queue, its last finished
+    run, and the activity it reported itself while that is still fresh."""
     now = int(time.time())
     out: dict[str, dict] = {}
     with _LOCK, _connect(root) as con:
@@ -241,7 +266,102 @@ def agent_states(root: Path, stale_after: int = 4 * 3600) -> dict[str, dict]:
             out.setdefault(r["agent"], {})["queued"] = r["n"]
         for r in con.execute("SELECT * FROM runs WHERE id IN (SELECT MAX(id) FROM runs WHERE finished>0 GROUP BY agent)"):
             out.setdefault(r["agent"], {})["last"] = _row(r)
+        for r in con.execute("SELECT * FROM activity WHERE ts>?", (now - ACTIVITY_TTL,)):
+            out.setdefault(r["agent"], {})["activity"] = {"kind": r["kind"], "label": r["label"], "service": r["service"]}
     return out
+
+
+# ── what an agent is doing right now, for the overview ───────────────────────
+ACTIVITY_KINDS = ("email", "research", "write", "edit", "thumbnail", "render", "record", "test",
+                  "publish", "plan", "review", "shorts", "work")
+ACTIVITY_SERVICES = ("proton", "youtube", "github", "huggingface", "comfyui", "davinci", "obs", "web")
+ACTIVITY_TTL = 10 * 60                  # a reported activity is forgotten this long after its last update
+ACTIVITY_LABEL = {
+    "email": "Reading email", "research": "Researching", "write": "Writing", "edit": "Editing",
+    "thumbnail": "Making thumbnails", "render": "Rendering", "record": "Recording the screen",
+    "test": "Testing a workflow", "publish": "Preparing the upload", "plan": "Planning",
+    "review": "Reviewing", "shorts": "Finding Shorts", "work": "Working",
+}
+# agent -> (kind, service, label) when nothing more specific is known
+_AGENT_ACTIVITY = {
+    "manager": ("plan", "", "Planning the work"),
+    "researcher": ("research", "web", "Researching"),
+    "writer": ("write", "", "Writing the script"),
+    "editor": ("edit", "davinci", "Planning the cut"),
+    "motion": ("edit", "", "Specifying the graphics"),
+    "thumbnail": ("thumbnail", "", "Designing thumbnails"),
+    "shorts": ("shorts", "youtube", "Finding Shorts moments"),
+    "publisher": ("publish", "youtube", "Preparing the upload"),
+    "workflow_maker": ("test", "comfyui", "Testing a workflow"),
+    "workflow_manager": ("review", "github", "Checking the published workflows"),
+}
+# (agent, kind of run) -> a better answer than the agent's default
+_RUN_ACTIVITY = {
+    ("manager", "round"): ("email", "proton", "Reading email"),
+    ("manager", "chat"): ("plan", "", "Answering in the chat"),
+    ("manager", "intake"): ("plan", "", "Setting up a new video"),
+    ("researcher", "round"): ("research", "web", "Scanning the niche"),
+}
+# words in an agent's own sentence that say more: (words, kind or "" to keep it, service, label or "")
+_TEXT_HINTS = (
+    (("mail", "email", "inbox", "proton"), "email", "proton", "Reading email"),
+    (("reddit",), "", "web", ""),
+    (("screen record", "recording", "obs "), "record", "obs", "Recording the screen"),
+    (("hugging face", "huggingface"), "", "huggingface", ""),
+    (("pull request", "github", "repository"), "", "github", ""),
+    (("transcript", "youtube", "comments", "videos in the niche"), "", "youtube", ""),
+    (("comfyui", "workflow test", "testing"), "test", "comfyui", "Testing a workflow"),
+    (("render",), "render", "", "Rendering"),
+)
+
+
+def clean_activity(kind: str, service: str = "", label: str = "") -> dict:
+    """An activity in the overview's vocabulary; unknown words fall back, never fail."""
+    kind = (kind or "").strip().lower().replace("-", "_")
+    service = (service or "").strip().lower()
+    kind = kind if kind in ACTIVITY_KINDS else "work"
+    return {"kind": kind, "label": (label or "").strip()[:80] or ACTIVITY_LABEL[kind],
+            "service": service if service in ACTIVITY_SERVICES else ""}
+
+
+def set_activity(root: Path, agent: str, kind: str, service: str = "", label: str = "") -> dict:
+    """A working agent says what it is doing right now. Kept until its task or
+    round ends, or for ACTIVITY_TTL without another report."""
+    a = clean_activity(kind, service, label)
+    with _LOCK, _connect(root) as con:
+        con.execute("INSERT OR REPLACE INTO activity(agent,kind,service,label,ts) VALUES(?,?,?,?,?)",
+                    (agent, a["kind"], a["service"], a["label"], int(time.time())))
+    return a
+
+
+def clear_activity(root: Path, agent: str) -> None:
+    with _LOCK, _connect(root) as con:
+        con.execute("DELETE FROM activity WHERE agent=?", (agent,))
+
+
+def derive_activity(agent: str, run_kind: str = "", text: str = "") -> dict:
+    """Best guess at what a busy agent is doing, from who it is, the kind of run
+    it is on and (for rounds) the sentence it last reported."""
+    kind, service, label = _RUN_ACTIVITY.get((agent, run_kind)) or _AGENT_ACTIVITY.get(agent) or ("work", "", "")
+    low = (text or "").lower()
+    for words, k, s, lab in _TEXT_HINTS if low else ():
+        if any(re.search(rf"\b{re.escape(w)}", low) for w in words):
+            kind, service, label = k or kind, s, lab or (label if not k else "")
+            break
+    return clean_activity(kind, service, label)
+
+
+def current_activity(agent: str, state: dict | None, busy: bool, text: str = "") -> dict | None:
+    """The overview's ``activity`` for one agent: what it reported itself if that
+    is fresh, otherwise derived; ``None`` when it is not working."""
+    if not busy:
+        return None
+    state = state or {}
+    if state.get("activity"):
+        return dict(state["activity"])
+    run = state.get("now") or {}
+    said = (run.get("text") or text) if run.get("kind", "round") == "round" else ""
+    return derive_activity(agent, run.get("kind", ""), said)
 
 
 # ── what makes sense to do next on a video ───────────────────────────────────

@@ -9,6 +9,7 @@ import { Jobs } from '@/pages/Jobs'
 import { Chat } from '@/pages/Chat'
 import { Film } from '@/pages/Film'
 import { Prompter } from '@/pages/Prompter'
+import { Roadmap } from '@/pages/Roadmap'
 import { Overview } from '@/pages/Overview'
 import { Models } from '@/pages/Models'
 import { Permissions } from '@/pages/Permissions'
@@ -43,6 +44,8 @@ function renderPage(route: string) {
       return <Agents />
     case 'files':
       return <Files />
+    case 'roadmap':
+      return <Roadmap />
     case 'settings':
       return <Settings />
     default:
@@ -63,6 +66,7 @@ const TITLES: Record<string, string> = {
   permissions: 'Permissions',
   agents: 'Runs',
   files: 'Files',
+  roadmap: 'Roadmap',
   settings: 'Settings',
 }
 

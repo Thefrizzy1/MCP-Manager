@@ -50,7 +50,7 @@ class ActionBody(BaseModel):
 @router.post("/api/v1/studio/action")
 async def api_studio_action(body: ActionBody):
     """A context button on a video: hand that piece of work to its agent."""
-    if not jobs.job_folder(body.job):
+    if not await asyncio.to_thread(jobs.job_folder, body.job):
         raise HTTPException(404, "No such video")
     if body.action not in studio.KIND_AGENT or body.action in ("chat", "intake"):
         raise HTTPException(400, "Unknown action")
@@ -62,7 +62,7 @@ async def api_studio_action(body: ActionBody):
 
 @router.get("/api/v1/studio/thread")
 async def api_studio_thread(job: str = studio.CHANNEL):
-    if job != studio.CHANNEL and not jobs.job_folder(job):
+    if job != studio.CHANNEL and not await asyncio.to_thread(jobs.job_folder, job):
         raise HTTPException(404, "No such video")
     return {"job": job, "messages": studio.thread(ROOT, job),
             "tasks": [t for t in studio.tasks(ROOT, job, limit=25)]}
@@ -76,7 +76,7 @@ class SayBody(BaseModel):
 @router.post("/api/v1/studio/say")
 async def api_studio_say(body: SayBody):
     """Write to the Channel Manager about a video (or the whole channel)."""
-    if body.job != studio.CHANNEL and not jobs.job_folder(body.job):
+    if body.job != studio.CHANNEL and not await asyncio.to_thread(jobs.job_folder, body.job):
         raise HTTPException(404, "No such video")
     msg = studio.post(ROOT, body.job, "user", body.text)
     studio.add_task(ROOT, body.job, "chat", body.text)
@@ -117,10 +117,11 @@ def read_off_files(folder) -> list[str]:
 async def api_studio_script(job: str):
     """The text to read while filming, split into sections. Prefers a read-off
     or filming document over the full script."""
-    folder = jobs.job_folder(job)
+    folder = await asyncio.to_thread(jobs.job_folder, job)
     if not folder:
         raise HTTPException(404, "No such video")
-    files = read_off_files(folder)
+    files = await asyncio.to_thread(read_off_files, folder)
     if not files:
         return {"job": job, "file": "", "sections": [], "files": []}
-    return {"job": job, "file": files[0], "sections": prompter.sections(jobs.read_doc(job, files[0])), "files": files}
+    text = await asyncio.to_thread(jobs.read_doc, job, files[0])
+    return {"job": job, "file": files[0], "sections": prompter.sections(text), "files": files}

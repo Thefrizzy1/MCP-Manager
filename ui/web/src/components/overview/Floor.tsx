@@ -1,0 +1,311 @@
+/** The studio floor: machines along the top with their resources, a work mat under each
+ *  where busy agents stand, and a lounge at the bottom where idle agents wait.
+ *  Robots are one flat list keyed by agent id, so the same element walks between spots. */
+import { useEffect, useState } from 'react'
+import { PixelLaptop, PixelRobot, PixelServer, WORKER_RAMP } from '@/components/PixelArt'
+import { ActivityBadge, ActivityIcon, ServiceMark, SERVICE_NAME, activityOf } from './activity'
+import { ago } from '@/lib/format'
+import type { Activity, Data, Machine, Specs, Worker } from './types'
+
+export const SHORT: Record<string, string> = {
+  manager: 'Manager',
+  researcher: 'Researcher',
+  writer: 'Writer',
+  editor: 'Sr. Editor',
+  motion: 'Motion',
+  thumbnail: 'Thumbnails',
+  shorts: 'Shorts',
+  publisher: 'Publisher',
+  workflow_maker: 'Wf. Maker',
+  workflow_manager: 'Wf. Manager',
+}
+
+const COL = 320 // room per machine
+const SEAT = 92 // room per robot
+const PAD = 64
+const MACH_H = 238 // machine, its name and its meters
+const WORK_ROW = 146 // a row of working robots (badge above the head)
+const REST_ROW = 112 // a row of waiting robots
+const GRAY: [string, string, string] = ['#888780', '#444441', '#B4B2A9']
+const SPEED = 150 // floor units per second while walking
+
+const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s)
+
+/** A long status breaks over two short lines so neighbours do not run into each other. */
+function twoLines(s: string): string[] {
+  if (s.length <= 14) return [s]
+  const mid = s.length / 2
+  const cuts = [...s.matchAll(/ /g)].map((m) => m.index ?? 0)
+  if (!cuts.length) return [clip(s, 15)]
+  const at = cuts.reduce((a, b) => (Math.abs(b - mid) < Math.abs(a - mid) ? b : a))
+  return [clip(s.slice(0, at), 15), clip(s.slice(at + 1), 15)]
+}
+
+interface Meter {
+  label: string
+  value: string
+  pct?: number
+}
+
+/** CPU, memory, GPU, video memory and disk, each with a bar when a live number is known. */
+function meters(s: Specs, live: boolean): Meter[] {
+  const out: Meter[] = []
+  const pct = (v?: number | null) => (live && v != null && isFinite(v) ? Math.max(0, Math.min(100, v)) : undefined)
+  if (s.cores) out.push({ label: 'CPU', value: `${s.cores} cores`, pct: pct(s.cpu_util ?? (s.load != null ? (s.load / s.cores) * 100 : undefined)) })
+  if (s.ram_gb) out.push({ label: 'RAM', value: s.ram_used_gb != null ? `${s.ram_used_gb}/${s.ram_gb} GB` : `${s.ram_gb} GB`, pct: pct(s.ram_used_gb != null ? (s.ram_used_gb / s.ram_gb) * 100 : undefined) })
+  if (s.gpu) out.push({ label: 'GPU', value: live && s.gpu_util != null ? `${s.gpu_util}%` : clip(s.gpu, 16), pct: pct(s.gpu_util) })
+  if (s.vram_gb) out.push({ label: 'VRAM', value: `${s.vram_used_gb ?? 0}/${s.vram_gb} GB`, pct: pct(((s.vram_used_gb ?? 0) / s.vram_gb) * 100) })
+  if (s.disk_total_gb) out.push({ label: 'Disk', value: `${s.disk_free_gb ?? 0} GB free`, pct: s.disk_free_gb != null ? Math.max(0, Math.min(100, (1 - s.disk_free_gb / s.disk_total_gb) * 100)) : undefined })
+  return out
+}
+
+function MachineBlock({ m, cx, working, onOpen }: { m: Machine; cx: number; working: boolean; onOpen: () => void }) {
+  const s = m.specs ?? {}
+  const line = !m.online
+    ? m.seen
+      ? `${m.form === 'laptop' ? 'closed' : 'off'} · last seen ${ago(m.seen)}`
+      : 'off · not connected yet'
+    : m.doing
+      ? clip(m.doing, 40)
+      : working
+        ? 'on · working'
+        : 'on · idle'
+  const list = meters(s, m.online)
+  const MW = 132
+  return (
+    <g role="button" tabIndex={0} className="cursor-pointer" aria-label={`${m.name}, ${line}`} onClick={onOpen} onKeyDown={(e) => e.key === 'Enter' && onOpen()}>
+      <rect x={cx - COL / 2 + 10} y={6} width={COL - 20} height={MACH_H - 8} rx={10} fill="transparent" />
+      {m.form === 'laptop' ? (
+        <PixelLaptop x={cx - 48} y={22} on={m.online} busy={working} />
+      ) : (
+        <PixelServer x={cx - 48} y={22} on={m.online} busy={working} fans={s.gpu ? 2 : 1} />
+      )}
+      <text x={cx} y={120} textAnchor="middle" style={{ fill: 'var(--ink)', fontSize: 14, fontWeight: 600 }}>
+        {clip(m.name, 30)}
+      </text>
+      <text x={cx} y={137} textAnchor="middle" style={{ fill: m.online && m.doing ? 'var(--room-violet)' : 'var(--ink-3)', fontSize: 11.5 }}>
+        {line}
+      </text>
+      <g opacity={m.online ? 1 : 0.6}>
+        {list.map((mt, k) => {
+          const x = cx - MW - 8 + (k % 2) * (MW + 16)
+          const y = 150 + Math.floor(k / 2) * 27
+          const tone = mt.pct == null ? 'var(--ink-3)' : mt.pct > 90 ? 'var(--danger)' : mt.pct > 70 ? 'var(--warn)' : 'var(--ok)'
+          return (
+            <g key={mt.label}>
+              <title>{`${mt.label}: ${mt.value}${mt.pct != null ? ` (${Math.round(mt.pct)}% in use)` : ''}`}</title>
+              <text x={x} y={y + 10} style={{ fill: 'var(--ink-3)', fontSize: 10.5, fontWeight: 600 }}>
+                {mt.label}
+              </text>
+              <text x={x + MW} y={y + 10} textAnchor="end" style={{ fill: 'var(--ink)', fontSize: 10.5 }}>
+                {mt.value}
+              </text>
+              <rect x={x} y={y + 14} width={MW} height={5} rx={2.5} style={{ fill: 'var(--surface-hover)' }} />
+              {mt.pct != null && <rect x={x} y={y + 14} width={Math.max(3, (MW * mt.pct) / 100)} height={5} rx={2.5} style={{ fill: tone, transition: 'width 0.6s ease' }} />}
+            </g>
+          )
+        })}
+      </g>
+    </g>
+  )
+}
+
+/** One agent. It keeps its place in the DOM, so a new x/y makes it walk there. */
+function Robot({ w, x, y, activity, status, onOpen }: { w: Worker; x: number; y: number; activity: Activity | null; status: string; onOpen: () => void }) {
+  // Remember where we were told to stand; a new spot starts a walk of a fitting length.
+  const [pos, setPos] = useState({ x, y, dur: 0, left: false, n: 0 })
+  if (pos.x !== x || pos.y !== y) {
+    const dist = Math.hypot(x - pos.x, y - pos.y)
+    setPos({ x, y, dur: Math.max(0.5, Math.min(5, dist / SPEED)), left: x < pos.x, n: pos.n + 1 })
+  }
+  const [walking, setWalking] = useState(false)
+  useEffect(() => {
+    if (!pos.n) return
+    setWalking(true)
+    const t = setTimeout(() => setWalking(false), pos.dur * 1000 + 80)
+    return () => clearTimeout(t)
+  }, [pos.n, pos.dur])
+
+  const on = w.active && w.enabled
+  const c = on ? (WORKER_RAMP[w.id] ?? GRAY) : GRAY
+  const working = !!activity && !walking
+  const lines = walking ? ['on the way'] : twoLines(status)
+  return (
+    <g
+      role="button"
+      tabIndex={0}
+      aria-label={`${w.label}, ${status}`}
+      className={`bot-move cursor-pointer${walking ? ' walking' : ''}`}
+      style={{ transform: `translate(${x}px, ${y}px)`, ['--walk' as string]: `${pos.dur}s` }}
+      onClick={onOpen}
+      onKeyDown={(e) => e.key === 'Enter' && onOpen()}
+    >
+      <rect x={-42} y={-6} width={84} height={104} rx={8} fill="transparent" />
+      <ellipse cx={-3} cy={61} rx={26} ry={4} fill="#000" opacity={0.12} />
+      <g transform={walking && pos.left ? 'translate(-15 0) scale(-1 1)' : undefined}>
+        <g className={walking ? 'bot-step' : working ? 'px-bob' : undefined}>
+          <g clipPath="url(#bot-upper)">
+            <PixelRobot kind={w.id} x={-30} y={0} px={5} active={on} busy={false} />
+          </g>
+        </g>
+        <g shapeRendering="crispEdges" opacity={on ? 1 : 0.55}>
+          {[-20, 0].map((lx, k) => (
+            <g key={lx} className={walking ? `bot-leg${k ? ' b' : ''}` : undefined}>
+              <rect x={lx} y={50} width={10} height={5} fill={c[0]} />
+              <rect x={lx} y={55} width={10} height={5} fill={c[1]} />
+            </g>
+          ))}
+        </g>
+      </g>
+      {working && activity && <ActivityBadge activity={activity} x={12} y={-38} tint={c[0]} />}
+      <text x={0} y={76} textAnchor="middle" style={{ fill: on ? 'var(--ink)' : 'var(--ink-3)', fontSize: 11.5, fontWeight: 600 }}>
+        {SHORT[w.id] ?? clip(w.label, 14)}
+      </text>
+      {lines.map((ln, k) => (
+        <text key={k} x={0} y={91 + k * 12} textAnchor="middle" style={{ fill: w.busy ? c[0] : 'var(--ink-3)', fontSize: 10.5 }}>
+          {ln}
+        </text>
+      ))}
+    </g>
+  )
+}
+
+/** A potted plant, for the lounge. */
+function Plant({ x, y }: { x: number; y: number }) {
+  const rows = ['..G..', '.GGG.', 'GGLGG', '.GGG.', '..S..', '.PPP.', '.PPP.']
+  return (
+    <g shapeRendering="crispEdges" aria-hidden="true">
+      {rows.flatMap((r, ry) =>
+        r.split('').map((ch, rx) =>
+          ch === '.' ? null : <rect key={`${rx}-${ry}`} x={x + rx * 5} y={y + ry * 5} width={5} height={5} fill={ch === 'G' ? '#639922' : ch === 'L' ? '#97C459' : ch === 'S' ? '#27500A' : '#BA7517'} />,
+        ),
+      )}
+    </g>
+  )
+}
+
+/** A water cooler, where idle robots gather. */
+function Cooler({ x, y }: { x: number; y: number }) {
+  return (
+    <g shapeRendering="crispEdges" aria-hidden="true">
+      <rect x={x + 4} y={y} width={12} height={14} fill="#85B7EB" />
+      <rect x={x + 6} y={y + 3} width={3} height={3} fill="#F1EFE8" className="px-led on" />
+      <rect x={x} y={y + 14} width={20} height={22} fill="#B4B2A9" />
+      <rect x={x + 3} y={y + 19} width={4} height={3} fill="#378ADD" />
+      <rect x={x + 13} y={y + 19} width={4} height={3} fill="#E24B4A" />
+      <rect x={x} y={y + 36} width={4} height={4} fill="#444441" />
+      <rect x={x + 16} y={y + 36} width={4} height={4} fill="#444441" />
+    </g>
+  )
+}
+
+export function Floor({ data, onMachine, onWorker }: { data: Data; onMachine: (id: string) => void; onWorker: (id: string) => void }) {
+  const { machines, workers } = data
+  const ids = new Set(machines.map((m) => m.id))
+  // A busy agent stands at the machine it is working on (else its home); an idle one waits in the lounge.
+  const deskOf = (w: Worker) => (!w.busy ? undefined : ids.has(w.at) ? w.at : ids.has(w.home) ? w.home : machines[0]?.id)
+  const teams = machines.map((m) => workers.filter((w) => deskOf(w) === m.id))
+
+  const n = Math.max(1, machines.length)
+  const width = Math.max(n * COL, Math.min(workers.length, 10) * SEAT + PAD * 2, 760)
+  const colW = width / n
+  const perDesk = Math.max(1, Math.min(3, Math.floor((colW - 24) / SEAT)))
+  const workRows = Math.max(1, ...teams.map((t) => Math.ceil(t.length / perDesk)))
+  const matTop = MACH_H + 4
+  const matH = workRows * WORK_ROW + 4
+  const loungeTop = matTop + matH + 20
+  const perRest = Math.max(1, Math.floor((width - PAD * 2) / SEAT))
+  const restRows = Math.max(1, Math.ceil(workers.length / perRest))
+  const loungeH = 30 + restRows * REST_ROW
+  const height = loungeTop + loungeH + 10
+
+  /** Every agent has its own seat in the lounge, so nobody shuffles when one leaves. */
+  const seat = (i: number) => {
+    const row = Math.floor(i / perRest)
+    const inRow = Math.min(perRest, workers.length - row * perRest)
+    return { x: width / 2 + ((i % perRest) - (inRow - 1) / 2) * SEAT, y: loungeTop + 30 + row * REST_ROW }
+  }
+  const spot = (w: Worker, i: number) => {
+    const mi = machines.findIndex((m) => m.id === deskOf(w))
+    if (mi < 0) return seat(i)
+    const k = teams[mi].indexOf(w)
+    const row = Math.floor(k / perDesk)
+    const inRow = Math.min(perDesk, teams[mi].length - row * perDesk)
+    return { x: mi * colW + colW / 2 + ((k % perDesk) - (inRow - 1) / 2) * SEAT, y: matTop + 46 + row * WORK_ROW }
+  }
+  const acts = workers.map(activityOf)
+  const status = (w: Worker, a: Activity | null) =>
+    !w.enabled ? 'switched off' : a ? clip(a.label, 28) : w.busy ? 'working' : w.queued ? `${w.queued} waiting` : w.schedule ? `next ${w.schedule}` : 'on call'
+  const busy = workers.map((w, i) => ({ w, a: acts[i] })).filter((r): r is { w: Worker; a: Activity } => !!r.a)
+
+  return (
+    <div className="w-full">
+      <div className="overflow-x-auto">
+        <svg viewBox={`0 0 ${width} ${height}`} width="100%" style={{ minWidth: Math.min(width, 680), maxWidth: width * 1.3, margin: '0 auto', display: 'block' }} role="group" aria-label="Machines and the agents working at them">
+          <defs>
+            <clipPath id="bot-upper">
+              <rect x={-40} y={-20} width={90} height={70} />
+            </clipPath>
+            <pattern id="floor-tiles" width={24} height={24} patternUnits="userSpaceOnUse">
+              <rect x={0} y={0} width={2} height={2} style={{ fill: 'var(--border)' }} />
+            </pattern>
+          </defs>
+          <rect x={0} y={matTop - 6} width={width} height={height - matTop + 6} rx={12} fill="url(#floor-tiles)" />
+
+          {machines.map((m, i) => {
+            const cx = i * colW + colW / 2
+            const mw = Math.min(colW - 24, perDesk * SEAT + 16)
+            return (
+              <g key={m.id}>
+                <MachineBlock m={m} cx={cx} working={m.online && (!!m.doing || teams[i].length > 0)} onOpen={() => onMachine(m.id)} />
+                <rect x={cx - mw / 2} y={matTop} width={mw} height={matH} rx={10} style={{ fill: 'var(--surface-2)', stroke: teams[i].length ? 'var(--border-strong)' : 'var(--border)' }} strokeWidth={1} />
+                <rect x={cx - 1} y={MACH_H - 4} width={2} height={8} style={{ fill: 'var(--border-strong)' }} />
+                {teams[i].length === 0 && (
+                  <text x={cx} y={matTop + matH / 2 + 4} textAnchor="middle" style={{ fill: 'var(--ink-3)', fontSize: 11 }}>
+                    {m.online ? 'nobody working here' : 'switched off'}
+                  </text>
+                )}
+              </g>
+            )
+          })}
+
+          <rect x={10} y={loungeTop} width={width - 20} height={loungeH} rx={12} style={{ fill: 'var(--surface-2)', stroke: 'var(--border)' }} strokeWidth={1} strokeDasharray="5 5" />
+          <text x={24} y={loungeTop + 18} style={{ fill: 'var(--ink-3)', fontSize: 11, fontWeight: 600, letterSpacing: '0.06em' }}>
+            LOUNGE · WAITING FOR WORK
+          </text>
+          <Plant x={16} y={loungeTop + loungeH - 42} />
+          <Cooler x={width - 38} y={loungeTop + loungeH - 48} />
+          {workers.map((w, i) => {
+            const s = seat(i)
+            return <ellipse key={w.id} cx={s.x - 3} cy={s.y + 61} rx={28} ry={5} style={{ fill: 'var(--border)' }} opacity={0.7} />
+          })}
+
+          {workers.map((w, i) => {
+            const p = spot(w, i)
+            return <Robot key={w.id} w={w} x={p.x} y={p.y} activity={acts[i]} status={status(w, acts[i])} onOpen={() => onWorker(w.id)} />
+          })}
+        </svg>
+      </div>
+
+      <ul className="mt-3 flex flex-wrap justify-center gap-x-5 gap-y-1.5 px-2 text-[12.5px] text-ink-2" aria-label="Working right now">
+        {busy.length === 0 && <li className="text-ink-3">Nobody is working right now.</li>}
+        {busy.map(({ w, a }) => (
+          <li key={w.id}>
+            <button className="flex items-center gap-1.5 hover:text-ink" onClick={() => onWorker(w.id)}>
+              <ActivityIcon activity={a} />
+              <span className="font-semibold text-ink">{SHORT[w.id] ?? w.label}</span>
+              <span>{a.label}</span>
+              {a.service && SERVICE_NAME[a.service] && (
+                <>
+                  <ServiceMark service={a.service} />
+                  <span className="text-ink-3">{SERVICE_NAME[a.service]}</span>
+                </>
+              )}
+              <span className="text-ink-3">· at {machines.find((m) => m.id === deskOf(w))?.name ?? 'the lounge'}</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}

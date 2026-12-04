@@ -8,60 +8,13 @@ import { Card, CardHeader } from '@/components/ui/Card'
 import { Button } from '@/components/ui/Button'
 import { Drawer } from '@/components/ui/Drawer'
 import { useToast } from '@/components/ui/Toast'
-import { PixelLaptop, PixelRobot, PixelServer, WORKER_RAMP } from '@/components/PixelArt'
+import { WORKER_RAMP } from '@/components/PixelArt'
+import { Floor } from '@/components/overview/Floor'
+import { ago } from '@/lib/format'
+import { ActivityIcon, ServiceMark, SERVICE_NAME, activityOf } from '@/components/overview/activity'
+import type { Data, Machine, Schedule, Worker } from '@/components/overview/types'
 import { cn } from '@/lib/cn'
 
-interface Schedule {
-  enabled: boolean
-  start: string
-  end: string
-  days: number[]
-  may_wake: boolean
-  may_power_off: boolean
-}
-interface Machine {
-  id: string
-  name: string
-  role?: string
-  can?: string[]
-  online: boolean
-  here?: boolean
-  seen: number
-  doing?: string
-  next?: string
-  schedule?: Schedule
-  form?: 'server' | 'laptop'
-  specs?: {
-    cores?: number
-    ram_gb?: number
-    gpu?: string
-    vram_gb?: number
-    vram_used_gb?: number
-    gpu_util?: number
-    disk_free_gb?: number
-    disk_total_gb?: number
-  }
-}
-interface Worker {
-  id: string
-  label: string
-  about: string
-  home: string
-  model: string
-  abilities: { text: string; state: 'running' | 'ready' | 'planned' }[]
-  active: boolean
-  busy: boolean
-  text: string
-  ts: number
-  next: string
-  at: string
-  since: number
-  queued: number
-  schedule: string
-  next_run: number
-  trigger: string
-  enabled: boolean
-}
 interface Run {
   id: number
   machine: string
@@ -72,19 +25,6 @@ interface Run {
   ok: number
   text: string
 }
-interface Event {
-  id: string
-  date: string
-  title: string
-  kind: string
-  history?: { ts: number; at: number; date: string; by: string; evidence: string; applied?: boolean }[]
-}
-interface Data {
-  machines: Machine[]
-  workers: Worker[]
-  models: string[]
-  calendar: { path: string; events: number; upcoming: Event[] }
-}
 
 const ABILITY: Record<string, { dot: string; label: string }> = {
   running: { dot: 'var(--ok)', label: 'runs by itself' },
@@ -92,92 +32,6 @@ const ABILITY: Record<string, { dot: string; label: string }> = {
   planned: { dot: 'var(--border-strong)', label: 'not built yet' },
 }
 const DAYS = ['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su']
-const COL = 250
-const SHORT: Record<string, string> = {
-  manager: 'Manager',
-  researcher: 'Researcher',
-  writer: 'Writer',
-  editor: 'Sr. Editor',
-  motion: 'Motion',
-  thumbnail: 'Thumbnails',
-  shorts: 'Shorts',
-  publisher: 'Publisher',
-  workflow_maker: 'Wf. Maker',
-  workflow_manager: 'Wf. Manager',
-}
-
-function ago(ts?: number) {
-  if (!ts) return 'never'
-  const m = Math.floor((Date.now() / 1000 - ts) / 60)
-  return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.floor(m / 60)} h ago` : `${Math.floor(m / 1440)} d ago`
-}
-const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s)
-
-/** The picture: every machine as a little server, its workers standing below it. */
-function FleetMap({ data, onMachine, onWorker }: { data: Data; onMachine: (id: string) => void; onWorker: (id: string) => void }) {
-  const ids = new Set(data.machines.map((m) => m.id))
-  // An agent stands at the machine it is working on right now, otherwise at its home.
-  const placeOf = (w: Worker) => (ids.has(w.at) ? w.at : ids.has(w.home) ? w.home : data.machines[0]?.id)
-  const teams = data.machines.map((m) => data.workers.filter((w) => placeOf(w) === m.id))
-  const rows = Math.max(1, ...teams.map((t) => Math.ceil(t.length / 3)))
-  const width = Math.max(1, data.machines.length) * COL
-  const height = 190 + rows * 112
-  return (
-    <svg viewBox={`0 0 ${width} ${height}`} width="100%" style={{ maxWidth: width * 1.25 }} role="img" aria-label="Machines and the agents working at them">
-      {data.machines.map((m, i) => {
-        const cx = i * COL + COL / 2
-        const working = m.online && (!!m.doing || teams[i].some((w) => w.busy))
-        const team = teams[i]
-        const s = m.specs ?? {}
-        const line = !m.online
-          ? m.seen
-            ? `${m.form === 'laptop' ? 'closed' : 'off'} · last seen ${ago(m.seen)}`
-            : 'off · not connected yet'
-          : m.doing
-            ? clip(m.doing, 32)
-            : [s.gpu && s.vram_gb ? `${s.vram_gb} GB GPU` : s.gpu ? s.gpu : s.cores ? `${s.cores} cores` : '', s.disk_free_gb != null ? `${s.disk_free_gb} GB free` : ''].filter(Boolean).join(' · ') || 'idle'
-        return (
-          <g key={m.id}>
-            <g role="button" tabIndex={0} className="cursor-pointer" onClick={() => onMachine(m.id)} onKeyDown={(e) => e.key === 'Enter' && onMachine(m.id)}>
-              <rect x={i * COL + 8} y={4} width={COL - 16} height={150} rx={10} fill="transparent" />
-              {m.form === 'laptop' ? (
-                <PixelLaptop x={cx - 48} y={22} on={m.online} busy={working} />
-              ) : (
-                <PixelServer x={cx - 48} y={22} on={m.online} busy={working} fans={s.gpu ? 2 : 1} />
-              )}
-              <text x={cx} y={118} textAnchor="middle" style={{ fill: 'var(--ink)', fontSize: 14, fontWeight: 600 }}>
-                {clip(m.name, 26)}
-              </text>
-              <text x={cx} y={136} textAnchor="middle" style={{ fill: m.doing ? 'var(--room-violet)' : 'var(--ink-3)', fontSize: 11.5 }}>
-                {line}
-              </text>
-            </g>
-            {team.map((w, k) => {
-              const row = Math.floor(k / 3)
-              const inRow = Math.min(3, team.length - row * 3)
-              const rx = cx + ((k % 3) - (inRow - 1) / 2) * 78
-              const ry = 168 + row * 112
-              const away = w.busy && w.at !== w.home
-              return (
-                <g key={w.id} role="button" tabIndex={0} className="cursor-pointer" onClick={() => onWorker(w.id)} onKeyDown={(e) => e.key === 'Enter' && onWorker(w.id)}>
-                  <rect x={rx - 38} y={ry - 4} width={76} height={108} rx={8} fill="transparent" />
-                  <PixelRobot kind={w.id} x={rx - 30} y={ry} px={5} active={w.active && w.enabled} busy={w.busy} />
-                  <text x={rx} y={ry + 76} textAnchor="middle" style={{ fill: w.active && w.enabled ? 'var(--ink)' : 'var(--ink-3)', fontSize: 11.5, fontWeight: 600 }}>
-                    {SHORT[w.id] ?? w.label}
-                  </text>
-                  <text x={rx} y={ry + 91} textAnchor="middle" style={{ fill: w.busy ? (WORKER_RAMP[w.id]?.[0] ?? 'var(--accent)') : 'var(--ink-3)', fontSize: 10.5 }}>
-                    {!w.enabled ? 'switched off' : w.busy ? (away ? 'working here' : 'working') : w.queued ? `${w.queued} waiting` : w.schedule ? `next ${w.schedule}` : 'on call'}
-                  </text>
-                </g>
-              )
-            })}
-          </g>
-        )
-      })}
-    </svg>
-  )
-}
-
 function fmtClock(ts: number) {
   return new Date(ts * 1000).toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' })
 }
@@ -236,10 +90,22 @@ function Timeline({ id, color }: { id: string; color: string }) {
 function WorkerDetail({ w, data, post }: { w: Worker; data: Data; post: (path: string, body: unknown) => void }) {
   const select = 'h-8 rounded-[var(--radius-sm)] border border-border-strong bg-surface px-2 text-[13px] text-ink'
   const at = data.machines.find((m) => m.id === w.at)?.name ?? w.at
+  const act = activityOf(w)
   return (
     <div className="space-y-4 text-[13px] text-ink-2">
       <p>{w.about}</p>
       <div className="rounded-[var(--radius-sm)] bg-surface-2 px-3 py-2 text-ink">
+        {act && (
+          <div className="mb-1 flex items-center gap-1.5 text-[12.5px] font-semibold">
+            <ActivityIcon activity={act} />
+            {act.label}
+            {SERVICE_NAME[act.service] && (
+              <span className="flex items-center gap-1 font-normal text-ink-3">
+                · <ServiceMark service={act.service} /> {SERVICE_NAME[act.service]}
+              </span>
+            )}
+          </div>
+        )}
         {w.busy ? `Working at ${at}: ${w.text}` : w.text || 'Nothing in hand.'}
         <div className="text-[11.5px] text-ink-3">
           {w.busy && w.since ? `since ${fmtClock(w.since)}` : w.ts ? `last worked ${ago(w.ts)}` : 'has not worked yet'}
@@ -417,8 +283,8 @@ export function Overview() {
           <p className="text-[13px] text-ink-3">Loading…</p>
         ) : (
           <div className="space-y-5">
-            <Card className="flex justify-center px-2 py-4">
-              <FleetMap data={data} onMachine={(id) => setOpen({ kind: 'machine', id })} onWorker={(id) => setOpen({ kind: 'worker', id })} />
+            <Card className="px-2 py-4">
+              <Floor data={data} onMachine={(id) => setOpen({ kind: 'machine', id })} onWorker={(id) => setOpen({ kind: 'worker', id })} />
             </Card>
 
             <Card>

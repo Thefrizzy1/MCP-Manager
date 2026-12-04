@@ -48,14 +48,14 @@ async def api_prompter_script(source: str):
         return {"source": source, "title": row["name"], "sections": prompter.sections(row["text"])}
     if kind != "job":
         raise HTTPException(400, "unknown kind of script")
-    folder = jobs.job_folder(ref)
+    folder = await asyncio.to_thread(jobs.job_folder, ref)
     if not folder:
         raise HTTPException(404, "No such video")
-    files = read_off_files(folder)
+    files = await asyncio.to_thread(read_off_files, folder)
     if not files:
         raise HTTPException(404, "This video has no script yet. Upload one.")
-    return {"source": source, "title": ref, "file": files[0],
-            "sections": prompter.sections(jobs.read_doc(ref, files[0]))}
+    text = await asyncio.to_thread(jobs.read_doc, ref, files[0])
+    return {"source": source, "title": ref, "file": files[0], "sections": prompter.sections(text)}
 
 
 class CommandBody(BaseModel):

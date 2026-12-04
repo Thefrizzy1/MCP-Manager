@@ -87,3 +87,24 @@ def test_the_newest_change_wins_and_a_hand_move_survives_old_mail(tmp_path):
         ("agent", "2026-11-27", True), ("you", "2026-11-24", True), ("agent", "2026-11-27", False), ("agent", "2026-11-26", True)]
     with pytest.raises(KeyError):
         C.move_event(tmp_path, "nope", "2026-11-24")
+
+
+def test_the_overview_says_what_agents_and_machines_are_doing(tmp_path):
+    from core import studio as S
+    from ui.api import overview as O
+    S.add_task(tmp_path, "20261119_Video", "edit_plan")
+    S.next_task(tmp_path, ["editor"], "windows-pc")
+    S.mark_round(tmp_path, "manager", True, "Shift started", "nas")
+    states = S.agent_states(tmp_path)
+    ws = {w["id"]: w for w in O._with_activity(F.workers(tmp_path, {}, states), states)}
+    assert ws["editor"]["activity"] == {"kind": "edit", "label": "Planning the cut", "service": "davinci"}
+    assert ws["manager"]["activity"] == {"kind": "email", "label": "Reading email", "service": "proton"}
+    assert ws["writer"]["activity"] is None and ws["writer"]["busy"] is False
+    assert {"id", "label", "busy", "text", "at", "home", "queued"} <= set(ws["editor"])   # the old fields stay
+    jobs = [{"machine": "gpu-render", "kind": "render_html", "status": "running", "started": 100000},
+            {"machine": "windows-pc", "kind": "screen_record", "status": "running", "started": 100000},
+            {"machine": "nas", "kind": "comfy_test", "status": "running", "started": 1},            # lost long ago
+            {"machine": "laptop", "kind": "comfy_test", "status": "queued", "started": 0}]
+    got = O._machine_activities(["nas", "gpu-server", "windows-pc", "laptop"], jobs, now=100060)
+    assert got == {"gpu-server": {"kind": "render", "label": "Rendering a thumbnail", "service": ""},
+                   "windows-pc": {"kind": "record", "label": "Recording the screen", "service": "obs"}}

@@ -48,6 +48,109 @@ interface Job {
   actions: { id: string; label: string; route?: string }[]
   tasks: { id: number; kind: string; agent: string; status: string; reason: string; blocked: boolean }[]
   published: { id: string; title: string; date: string; views: number | null } | null
+  match?: Match
+}
+interface MatchCandidate {
+  id: string
+  title: string
+  date: string
+  kind: string
+  score: number
+  why: string
+  taken: boolean
+}
+// Why an upload is (or is not) on the job: pinned by hand, a link in the files, the pack, the title.
+interface Match {
+  reason: '' | 'url' | 'pinned' | 'link' | 'pack' | 'title' | 'unlinked' | 'ambiguous'
+  why: string
+  pin: string
+  candidates: MatchCandidate[]
+}
+const MATCH_REASON: Record<string, string> = {
+  url: 'URL saved by hand',
+  pinned: 'pinned by hand',
+  link: 'link in the files',
+  pack: 'title in the upload pack',
+  title: 'title and date',
+}
+
+/** Pick the upload that belongs to a job, unlink a wrong one, or go back to automatic. */
+function MatchControl({ job, onPin }: { job: Job; onPin: (video: string) => void }) {
+  const m = job.match
+  const [manual, setManual] = useState('')
+  if (!m) return null
+  const current = job.published?.id ?? ''
+  const others = m.candidates.filter((c) => c.id !== current)
+  return (
+    <section className="space-y-1.5 text-[12px] text-ink-2">
+      <div className="font-semibold text-ink">Upload on the channel</div>
+      {job.published ? (
+        <div title={m.why}>
+          Matched to <span className="text-ink">{job.published.title || job.published.id}</span>
+          {MATCH_REASON[m.reason] ? ` (${MATCH_REASON[m.reason]})` : ''}. <span className="text-ink-3">{m.why}</span>
+        </div>
+      ) : m.reason === 'url' ? (
+        <div>The published URL above was saved by hand.</div>
+      ) : (
+        <div title={m.why}>
+          {m.reason === 'unlinked'
+            ? 'Unlinked by hand: no upload is matched.'
+            : m.reason === 'ambiguous'
+              ? 'No match: more than one upload fits. Pick the right one.'
+              : 'No upload is matched. A match is only made when it is certain.'}
+        </div>
+      )}
+      {m.reason !== 'url' && others.length > 0 && (
+        <div className="space-y-1">
+          {others.map((c) => (
+            <div key={c.id} className="flex items-center gap-2" title={c.why}>
+              <Button size="sm" onClick={() => onPin(c.id)}>
+                This one
+              </Button>
+              <a className="min-w-0 flex-1 truncate text-ink hover:underline" href={`https://youtu.be/${c.id}`} target="_blank" rel="noreferrer">
+                {c.title}
+              </a>
+              <span className="shrink-0 text-[11px] text-ink-3">
+                {c.kind === 'short' ? 'Short · ' : ''}
+                {c.date || 'no date'}
+                {c.taken ? ' · on another video' : ''}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      {m.reason !== 'url' && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <input
+            className="h-7 min-w-[180px] flex-1 rounded-[6px] border border-border bg-surface px-2 text-[12px] text-ink"
+            placeholder="Or paste the YouTube URL or video id"
+            value={manual}
+            onChange={(e) => setManual(e.target.value)}
+          />
+          <Button
+            size="sm"
+            disabled={!manual.trim()}
+            onClick={() => {
+              onPin(manual.trim())
+              setManual('')
+            }}
+          >
+            Pin
+          </Button>
+          {(job.published || m.reason === 'ambiguous') && m.reason !== 'unlinked' && (
+            <Button size="sm" onClick={() => onPin('none')} title="No upload on the channel is this video">
+              {job.published ? 'Wrong video, unlink' : 'None of them'}
+            </Button>
+          )}
+          {m.pin && (
+            <Button size="sm" variant="ghost" onClick={() => onPin('')} title="Drop the manual choice and match automatically again">
+              Back to automatic
+            </Button>
+          )}
+        </div>
+      )}
+    </section>
+  )
 }
 interface Activity {
   ts: number
@@ -263,12 +366,26 @@ function JobRow({
           <div className="space-y-1.5 text-[12px] text-ink-2">
             <div>Started {job.start}{job.idle_days ? ` · last touched ${job.idle_days}d ago` : ' · touched today'}</div>
             {job.published && (
-              <div>
+              <div title={job.match?.why ? `Why this upload: ${job.match.why}` : undefined}>
                 Live since {job.published.date || 'recently'}:{' '}
                 <a className="text-accent hover:underline" href={job.publish_url} target="_blank" rel="noreferrer">
                   {job.published.title}
                 </a>
                 {job.published.views != null && ` · ${job.published.views.toLocaleString()} views`}
+                {job.match && MATCH_REASON[job.match.reason] && (
+                  <span className="text-ink-3"> · matched by {MATCH_REASON[job.match.reason]}</span>
+                )}{' '}
+                <button type="button" className="text-ink-3 underline hover:text-accent" onClick={() => onDetails(job.id)}>
+                  wrong video?
+                </button>
+              </div>
+            )}
+            {!job.published && !job.publish_url && job.match && job.match.candidates.length > 0 && (
+              <div title={job.match.why || 'A match is only made when it is certain'}>
+                {job.match.reason === 'unlinked' ? 'Upload unlinked by hand' : 'Not matched to an upload'} ·{' '}
+                <button type="button" className="text-accent hover:underline" onClick={() => onDetails(job.id)}>
+                  {job.match.candidates.length} possible, pick one
+                </button>
               </div>
             )}
             {job.note && <div className="text-ink">{job.note}</div>}
@@ -313,6 +430,16 @@ function JobDrawer({ id, onClose }: { id: string; onClose: () => void }) {
   async function save(changes: Record<string, unknown>) {
     try {
       await api.post('/api/v1/jobs/update', { job: id, ...changes })
+      qc.invalidateQueries({ queryKey: ['job', id] })
+      qc.invalidateQueries({ queryKey: ['jobs'] })
+    } catch (e) {
+      toast.error(String(e))
+    }
+  }
+
+  async function pin(video: string) {
+    try {
+      await api.post('/api/v1/jobs/match', { job: id, video })
       qc.invalidateQueries({ queryKey: ['job', id] })
       qc.invalidateQueries({ queryKey: ['jobs'] })
     } catch (e) {
@@ -435,6 +562,8 @@ function JobDrawer({ id, onClose }: { id: string; onClose: () => void }) {
               />
             </label>
           </section>
+
+          <MatchControl job={job} onPin={pin} />
 
           {job.thumbnails.length > 0 && (
             <section>

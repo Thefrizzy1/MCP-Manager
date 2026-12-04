@@ -142,7 +142,17 @@ def ram_gb() -> int:
         return 0
 
 
+_STATIC: dict = {}                # values that do not change while this program runs
+
+
 def boot_ts() -> int:
+    """When the machine started. Read once: it cannot change without a restart of this program."""
+    if not _STATIC.get("boot_ts"):
+        _STATIC["boot_ts"] = _boot_ts()
+    return _STATIC["boot_ts"]
+
+
+def _boot_ts() -> int:
     try:
         if WIN:
             import ctypes
@@ -178,7 +188,20 @@ def lan_mac(cfg: dict) -> str:
 
     That is the adapter a wake packet has to hit. A machine with several
     adapters (VPN, virtual switches) must not report one of the others.
+    Looked up again once an hour; a guess (network not up yet) is never kept.
     """
+    hit = _STATIC.get("mac")
+    if hit and time.time() - hit[1] < 3600:
+        return hit[0]
+    mac = _adapter_mac(cfg)
+    if mac:
+        _STATIC["mac"] = (mac, time.time())
+        return mac
+    return ":".join(f"{(uuid.getnode() >> sh) & 0xff:02X}" for sh in range(40, -1, -8))
+
+
+def _adapter_mac(cfg: dict) -> str:
+    """The adapter's MAC, or '' when it could not be found."""
     try:
         host = re.sub(r"^https?://", "", cfg["plutus_mcp"]).split("/")[0].split(":")[0]
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -204,13 +227,14 @@ def lan_mac(cfg: dict) -> str:
                 return Path(f"/sys/class/net/{dev}/address").read_text().strip().upper()
     except Exception:
         pass
-    return ":".join(f"{(uuid.getnode() >> sh) & 0xff:02X}" for sh in range(40, -1, -8))
+    return ""
 
 
 def specs(cfg: dict) -> dict:
-    out = {"cores": os.cpu_count() or 0, "ram_gb": ram_gb(), "boot_ts": boot_ts(),
-           "mac": lan_mac(cfg),
-           "os": f"{platform.system()} {platform.release()}"}
+    if "fixed" not in _STATIC:
+        _STATIC["fixed"] = {"cores": os.cpu_count() or 0, "ram_gb": ram_gb(),
+                            "os": f"{platform.system()} {platform.release()}"}
+    out = dict(_STATIC["fixed"], boot_ts=boot_ts(), mac=lan_mac(cfg))
     try:
         du = shutil.disk_usage(cfg["disk_path"] or cfg["comfy_dir"] or str(HERE))
         out.update(disk_free_gb=round(du.free / 1e9), disk_total_gb=round(du.total / 1e9))

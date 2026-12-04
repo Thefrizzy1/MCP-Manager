@@ -64,7 +64,9 @@ export function Chat() {
   const thread = useQuery({
     queryKey: ['thread', job],
     queryFn: () => api.get<Thread>(`/api/v1/studio/thread?job=${encodeURIComponent(job)}`),
-    refetchInterval: 5000,
+    // Quick while an agent is answering, slower when nothing is pending.
+    refetchInterval: (q) =>
+      (q.state.data?.tasks ?? []).some((t) => t.status === 'queued' || t.status === 'running') ? 3000 : 10000,
   })
   const open = (jobs.data?.jobs ?? []).filter((j) => !j.archived)
   const messages = thread.data?.messages ?? []

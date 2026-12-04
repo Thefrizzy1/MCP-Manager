@@ -7,6 +7,7 @@ import { Card, CardHeader } from '@/components/ui/Card'
 import { Button } from '@/components/ui/Button'
 import { useToast } from '@/components/ui/Toast'
 import { cn } from '@/lib/cn'
+import { ago } from '@/lib/format'
 import { navigate } from '@/lib/router'
 
 interface LabEntry {
@@ -63,12 +64,6 @@ const STATUS_TEXT: Record<string, string> = {
   waiting: 'Waiting for ComfyUI support or an input',
   published: 'Workflow published',
   skipped: 'Skipped',
-}
-
-function ago(ts?: number) {
-  if (!ts) return 'never'
-  const m = Math.floor((Date.now() / 1000 - ts) / 60)
-  return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.floor(m / 60)} h ago` : `${Math.floor(m / 1440)} d ago`
 }
 
 type TestState = 'queued' | 'testing' | 'done' | 'failed' | undefined

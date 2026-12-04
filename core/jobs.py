@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from datetime import date, datetime
 from pathlib import Path
@@ -63,6 +64,7 @@ _SCAN_CAP = 600            # files looked at per stage folder; enough for dates,
 ARCHIVE_AFTER_DAYS = 30    # untouched this long => out of the active view
 _CACHE_TTL = 120.0
 _cache: dict = {"ts": 0.0, "root": "", "jobs": []}
+_SCAN_LOCK = threading.RLock()      # taken before studio's lock, never the other way round
 
 
 # Colour labels for videos. The list is editable (data/jobs_labels.json); these are the defaults.
@@ -225,7 +227,10 @@ def _pick_thumbnails(upload: Path) -> list[str]:
 
 _STOP = {"the", "a", "an", "of", "on", "in", "to", "for", "and", "vs", "my", "your", "i", "with",
          "part", "new", "first", "impressions", "video", "videos", "sponsored", "how", "free",
-         "is", "it", "this", "that", "at", "by", "from", "me", "you", "we", "be", "or"}
+         "is", "it", "this", "that", "at", "by", "from", "me", "you", "we", "be", "or",
+         # filler that differs between a working title and the published one
+         "as", "so", "ve", "have", "has", "many", "every", "all", "actually", "really", "just",
+         "till", "until"}
 
 
 def _video_id(url: str) -> str:
@@ -261,10 +266,12 @@ def save_uploads(root: Path, channel: str, videos: list[dict]) -> dict:
     """Store the channel's uploads (id, title, published, kind) for publish matching."""
     rows = [{"id": v.get("id", ""), "title": v.get("title", ""),
              "published": (v.get("published") or "")[:10], "kind": v.get("kind", "video"),
-             "views": v.get("views")} for v in videos if v.get("id")]
+             "views": v.get("views"), **({"duration": v["duration"]} if v.get("duration") else {})}
+            for v in videos if v.get("id")]
     data = {"ts": int(time.time()), "channel": channel, "videos": rows}
     write_json(_uploads_path(root), data)
     _cache["ts"] = 0.0
+    _cache["matches_stale"] = True
     return data
 
 
@@ -285,69 +292,332 @@ def _pack_text(folder: Path) -> str:
         return ""
 
 
-def match_uploads(candidates: list[dict], videos: list[dict]) -> dict[str, dict]:
-    """Pair long-form uploads with jobs. Each video and each job is used once.
+# ── Matching uploads to jobs ────────────────────────────────────────────────
+# A wrong match is worse than a missing one: it marks a video published and
+# sends its folder to the archive. So a pair is only made on an explicit link
+# (pinned by hand, or a URL in the folder's files) or on strong evidence that
+# holds in both directions with a clear margin over the runner-up.
 
-    ``candidates`` are ``{"id", "start", "title", "pack"}``. A video matches a job
-    when its title appears in the job's upload pack, when nearly all of its title
-    words do, or when the folder's own words are in the video title. It must
-    have gone live after the folder was started (and within ~3 months) when the
-    publish date is known. Closest date wins a tie, so "Part 2" and "Part 3" of
-    the same series do not swap.
+# Words nearly every title on an AI channel has: they say little about which video it is.
+_GENERIC = {"ai", "local", "locally", "model", "comfyui", "vram", "free", "gpu", "rtx", "3060",
+            "3050", "12gb", "4gb", "8gb", "16gb", "workflow", "run", "test", "tested", "laptop",
+            "pc", "gguf", "image", "setup", "full", "short"}
+_MATCH_MIN = 0.6           # share of the folder's (weighted) words the upload title must have
+_MATCH_MARGIN = 0.08       # lead the best pair needs over the runner-up, both ways
+_MATCH_WINDOW = 100        # days after the folder's start an upload may still be this job
+_LINK_FILE = re.compile(r"(youtube|published|publish|live|link|url)", re.I)
+_LINK_LINE = re.compile(r"^\W*(published|publish url|live|live url|live at|youtube|youtube url|"
+                        r"video url|final url|url|link)\s*[:=]", re.I)
+_YT_ID = re.compile(r"(?:youtu\.be/|[?&]v=|/shorts/|/embed/)([A-Za-z0-9_-]{11})")
+_LINE_LEAD = re.compile(r"^[\s#>*\-–•|`\"'“”\d.()\[\]]+|^\s*(?:title|option|titel)s?\s*\d*\s*[:.)\-]\s*", re.I)
+
+
+def _is_short(v: dict) -> bool:
+    if v.get("kind") == "short" or "#short" in (v.get("title") or "").lower():
+        return True
+    try:
+        return 0 < float(v.get("duration") or 0) <= 62
+    except (TypeError, ValueError):
+        return False
+
+
+def _folder_kind(name: str, label: str = "") -> str:
+    """'short' when the folder says so itself, else '' (not knowable)."""
+    if re.search(r"\bshorts?\b", name.replace("_", " "), re.I) or label.lower() in ("short", "shorts"):
+        return "short"
+    return ""
+
+
+def _weights(texts: list[str]) -> dict[str, float]:
+    """How much each word says about which video it is (0..1).
+
+    Channel-wide filler is down-weighted twice: by a fixed list, and by how many
+    of the channel's titles and folders carry the word (IDF) once there are
+    enough of them for that to mean something.
     """
-    pairs = []
-    for v in videos:
-        if v.get("kind", "video") != "video" or not v.get("title"):
+    import math
+    docs = [set(_tokens(t)) for t in texts if t]
+    n = len(docs)
+    df: dict[str, int] = {}
+    for d in docs:
+        for t in d:
+            df[t] = df.get(t, 0) + 1
+    out = {}
+    for t, k in df.items():
+        w = 0.3 if t in _GENERIC else 1.0
+        if n >= 8:
+            w *= min(1.0, max(0.15, 1.5 * math.log(n / k) / math.log(n)))
+        out[t] = w
+    return out
+
+
+def _clean_line(line: str) -> str:
+    prev = None
+    while prev != line:
+        prev = line
+        line = _LINE_LEAD.sub("", line)
+    return re.sub(r"\(\s*\d+\s*(chars?|characters)\s*\)\s*$", "", line.strip(" *_`\"'“”"), flags=re.I)
+
+
+def _pack_lines(pack: str) -> list[str]:
+    return [c for c in (_clean_line(x) for x in re.split(r"\n|\\n", pack or "")[:800]) if c]
+
+
+def _pack_hit(lines: list[tuple[str, set[str]]], vnorm: str, vt: set[str], w: dict[str, float]) -> str:
+    """'exact' when the upload's title is a line of the pack, 'near' when a line is almost it.
+
+    Only whole lines count. A pack that merely mentions another video in a
+    sentence, or happens to contain every word of its title somewhere, says nothing.
+    """
+    words = len(vnorm.split())
+    if words < 2:
+        return ""
+    near = False
+    for lnorm, lt in lines:
+        if lnorm == vnorm:
+            return "exact"
+        if words >= 4 and vnorm in lnorm and len(lnorm.split()) - words <= 3:
+            return "exact"
+        if not near and len(vt) >= 3:
+            union = sum(w.get(t, 1.0) for t in vt | lt)
+            near = bool(union) and sum(w.get(t, 1.0) for t in vt & lt) / union >= 0.8
+    return "near" if near else ""
+
+
+def folder_links(folder: Path, pack: str = "") -> list[str]:
+    """YouTube ids this folder names as *its* video: a link file, or a labelled line in the pack.
+
+    Links inside a description (to other videos, playlists, the main video of a
+    Short) are not that, so only ``Published: <url>`` style lines and small
+    files named like a link (``youtube.url``, ``published.txt``) are read.
+    """
+    ids: list[str] = []
+    for line in re.split(r"\n|\\n", pack or ""):
+        if _LINK_LINE.match(line):
+            ids += _YT_ID.findall(line)
+    for sub in ("", "upload"):
+        try:
+            entries = list(os.scandir(folder / sub if sub else folder))
+        except OSError:
             continue
-        vt = set(_tokens(v["title"]))
-        vnorm = _norm(v["title"])
+        for e in entries[:_SCAN_CAP]:
+            ext = Path(e.name).suffix.lower()
+            if not e.is_file() or not _visible(e.name):
+                continue
+            if ext in (".url", ".webloc") or (ext in (".txt", ".md") and _LINK_FILE.search(Path(e.name).stem)
+                                              and not _UPLOAD_PACK.match(e.name)):
+                try:
+                    if e.stat().st_size > 20_000:
+                        continue
+                    with open(e.path, encoding="utf-8", errors="replace") as fh:
+                        ids += _YT_ID.findall(fh.read())
+                except OSError:
+                    continue
+    return list(dict.fromkeys(ids))
+
+
+def _days(n: int) -> str:
+    return "the same day" if n == 0 else f"{abs(n)} day{'s' if abs(n) != 1 else ''} {'after' if n > 0 else 'before'}"
+
+
+def match_report(candidates: list[dict], videos: list[dict]) -> dict[str, dict]:
+    """Pair the channel's uploads with jobs, and say why. Each is used once.
+
+    ``candidates`` are ``{"id", "start", "title", "pack"}`` plus, optionally,
+    ``pin`` (a video id set by hand, or "none"), ``links`` (ids found in the
+    folder's files) and ``kind`` ("short" when the folder is known to be one).
+
+    Returns, per job id, ``{"video", "reason", "why", "candidates"}``. ``reason``
+    is "pinned", "link", "pack" or "title" for a match, "unlinked" when it was
+    switched off by hand, "ambiguous" or "" for none. Order of trust:
+
+    1. A pin set by hand.
+    2. A link in the folder's own files, unless the upload plainly belongs to
+       another folder or is the wrong kind.
+    3. The title: the folder's distinctive words in the upload's title (or the
+       exact title as a line of the upload pack), published on or after the
+       folder's start, and the best pair for both the folder and the upload by a
+       clear margin. Anything less is no match; the candidates are listed.
+    """
+    vids = [v for v in videos if v.get("id") and v.get("title")]
+    by_id = {v["id"]: v for v in vids}
+    out: dict[str, dict] = {c["id"]: {"video": None, "reason": "", "why": "", "candidates": []}
+                            for c in candidates}
+    used: set[str] = set()
+    open_jobs: dict[str, dict] = {}
+    for c in candidates:
+        pin = c.get("pin") or ""
+        if pin == "none":
+            out[c["id"]].update(reason="unlinked", why="Unlinked by hand: no upload is matched to this folder.")
+        elif pin and pin not in used:
+            out[c["id"]].update(video=by_id.get(pin) or {"id": pin, "title": "", "published": "",
+                                                          "kind": "video", "views": None},
+                                reason="pinned", why="Pinned by hand.")
+            used.add(pin)
+            continue
+        open_jobs[c["id"]] = c          # an unlinked job still gets its candidates listed
+
+    w = _weights([v["title"] for v in vids] + [c["title"] for c in candidates])
+
+    def wsum(tokens) -> float:
+        return sum(w.get(t, 1.0) for t in tokens)
+
+    vinfo = {}
+    for v in vids:
         try:
             vdate = date.fromisoformat(v["published"]) if v.get("published") else None
         except ValueError:
             vdate = None
-        for c in candidates:
-            gap = 0
-            if vdate:
-                gap = (vdate - date.fromisoformat(c["start"])).days
-                if gap < -1 or gap > 100:      # live before the folder existed: not this job
-                    continue
-            jt = set(_tokens(c["title"]))
-            hit = len(jt & vt)
-            score = 0.0
-            if jt and hit >= min(2, len(jt)) and hit / len(jt) >= 0.6:
-                score = hit / len(jt)
-            if c["pack"]:
-                pnorm = _norm(c["pack"])
-                if vnorm and vnorm in pnorm:
-                    score = max(score, 2.0)
-                else:
-                    pt = set(_tokens(c["pack"]))
-                    strong = [t for t in vt if len(t) > 3 or t.isdigit()]
-                    if len(strong) >= 3 and sum(t in pt for t in strong) / len(strong) >= 0.8:
-                        score = max(score, 1.2)
-            # Without a publish date nothing ties a video to a time, so only a sure
-            # thing counts: its exact title in the pack, or every folder word in it.
-            if not vdate and score < 1.0 or (not vdate and score == 1.2):
-                score = 0.0
-            # One shared word is not enough unless the dates sit right on each other.
-            if score and len(jt) == 1 and score < 1.2 and not (vdate and 0 <= gap <= 21):
-                score = 0.0
-            if score:
-                pairs.append((score, -abs(gap), c["id"], v))
-    out: dict[str, dict] = {}
-    used: set[str] = set()
-    for _score, _gap, jid, v in sorted(pairs, key=lambda p: (p[0], p[1]), reverse=True):
-        if jid in out or v["id"] in used:
+        vinfo[v["id"]] = (set(_tokens(v["title"])), _norm(v["title"]), vdate, _is_short(v))
+
+    # Every plausible pair, scored. ``ok`` = strong enough to be a match by itself.
+    pairs: dict[str, dict[str, dict]] = {}
+    for jid, c in open_jobs.items():
+        jt = set(_tokens(c["title"]))
+        jw = wsum(jt)
+        lines = [(_norm(x), set(_tokens(x))) for x in _pack_lines(c.get("pack") or "")]
+        lines = [x for x in lines if x[0]]
+        try:
+            start = date.fromisoformat(c["start"])
+        except (ValueError, KeyError, TypeError):
+            start = None
+        row: dict[str, dict] = {}
+        for v in vids:
+            vt, vnorm, vdate, short = vinfo[v["id"]]
+            if v["id"] in used:
+                continue
+            kind = c.get("kind") or ""
+            if (kind == "short" and not short) or (kind == "video" and short):
+                continue
+            gap = (vdate - start).days if vdate and start else None
+            dated_ok = gap is None or -1 <= gap <= _MATCH_WINDOW
+            shared = jt & vt
+            cov_f = wsum(shared) / jw if jw else 0.0
+            cov_v = wsum(shared) / wsum(vt) if vt else 0.0
+            distinct = [t for t in shared if w.get(t, 1.0) >= 0.5]
+            pack = _pack_hit(lines, vnorm, vt, w) if lines else ""
+            title_ok = (len(shared) >= min(2, len(jt)) and cov_f >= _MATCH_MIN and bool(distinct)
+                        if jt else False)
+            if title_ok and gap is None and (cov_f < 0.99 or len(shared) < 2):
+                title_ok = False      # no date to check it against: only a complete name counts
+            if title_ok and len(jt) == 1 and not (gap is not None and 0 <= gap <= 21):
+                title_ok = False      # one shared word needs the dates right on each other
+            if title_ok and short and not kind and cov_v < _MATCH_MIN:
+                title_ok = False      # a Short only takes a folder that is named like it
+            pack_ok = pack == "exact" or (pack == "near" and gap is not None)
+            base = 1.5 if pack == "exact" else 1.1 if pack_ok else cov_f if title_ok else 0.0
+            ok = bool(base) and dated_ok
+            near = 0.3 * max(0.0, 1 - abs(gap) / 45) if gap is not None and dated_ok else 0.0
+            score = (base or cov_f * 0.5) + (0.2 * cov_f if pack_ok else 0) + 0.15 * cov_v + near
+            if not ok and not distinct and cov_f < 0.3 and not pack:
+                continue
+            if pack_ok:
+                why = ("Its exact title is a line in this folder's upload pack" if pack == "exact"
+                       else "A title in this folder's upload pack is nearly its title")
+                reason = "pack"
+            else:
+                why = (f"{round(cov_f * 100)}% of the folder's name is in its title"
+                       + (f" ({', '.join(sorted(shared, key=lambda t: -w.get(t, 1.0))[:5])})" if shared else ""))
+                reason = "title"
+            if gap is not None:
+                why += f"; live {_days(gap)} the folder was started"
+                if not dated_ok:
+                    why += " (outside the plausible window)"
+            else:
+                why += "; no publish date known"
+            row[v["id"]] = {"ok": ok, "score": round(score, 4), "reason": reason, "why": why,
+                            "cov_f": cov_f, "title_ok": title_ok and dated_ok, "short": short}
+        # A folder is a long-form video unless it says otherwise: Shorts are only
+        # looked at when no long-form upload fits it.
+        if not c.get("kind") and any(p["ok"] and not p["short"] for p in row.values()):
+            for p in row.values():
+                if p["short"]:
+                    p["ok"] = False
+        pairs[jid] = row
+
+    def take(jid: str, vid: str, reason: str, why: str) -> None:
+        out[jid].update(video=by_id[vid], reason=reason, why=why)
+        used.add(vid)
+        open_jobs.pop(jid, None)
+
+    unlinked = {jid for jid, r in out.items() if r["reason"] == "unlinked"}
+
+    # 2. Links in the folder's own files.
+    claims: dict[str, list[str]] = {}
+    for jid, c in open_jobs.items():
+        if jid in unlinked:
             continue
-        out[jid] = v
-        used.add(v["id"])
+        ids = [i for i in dict.fromkeys(c.get("links") or []) if i in by_id and i not in used]
+        if len(ids) != 1:
+            continue                  # none, or several: the files do not single one out
+        short = vinfo[ids[0]][3]
+        kind = c.get("kind") or ""
+        if (kind == "short" and not short) or (kind == "video" and short):
+            continue
+        claims.setdefault(ids[0], []).append(jid)
+    for vid, jids in claims.items():
+        named = [j for j in pairs if j not in unlinked and pairs[j].get(vid, {}).get("title_ok")]
+        if len(jids) > 1:
+            jids = [j for j in jids if j in named]
+        if len(jids) != 1:
+            continue
+        if named and jids[0] not in named:
+            continue                  # another folder is named after this upload: the link is a mention
+        take(jids[0], vid, "link", "A link to it is in this folder's files.")
+
+    # 3. Title and upload pack: mutual best, with a margin, until nothing changes.
+    def best(scores: list[tuple[float, str]]) -> str | None:
+        scores.sort(reverse=True)
+        if not scores:
+            return None
+        if len(scores) > 1 and scores[0][0] - scores[1][0] < _MATCH_MARGIN:
+            return None
+        return scores[0][1]
+
+    changed = True
+    while changed:
+        changed = False
+        live = [j for j in open_jobs if j not in unlinked]
+        for jid in live:
+            vid = best([(p["score"], v) for v, p in pairs[jid].items() if p["ok"] and v not in used])
+            if not vid:
+                continue
+            # A claim made only through the pack loses to a folder named after the upload.
+            rivals = [(pairs[j][vid]["score"], j) for j in live if pairs[j].get(vid, {}).get("ok")]
+            if not pairs[jid][vid]["title_ok"] and any(
+                    pairs[j][vid]["title_ok"] for _s, j in rivals if j != jid):
+                continue
+            if best(rivals) != jid:
+                continue
+            p = pairs[jid][vid]
+            take(jid, vid, p["reason"], p["why"] + ". Best fit both ways by a clear margin.")
+            changed = True
+            break
+
+    for jid, row in pairs.items():
+        res = out[jid]
+        ranked = sorted(row.items(), key=lambda kv: kv[1]["score"], reverse=True)
+        res["candidates"] = [
+            {"id": vid, "title": by_id[vid]["title"], "date": by_id[vid].get("published", ""),
+             "kind": "short" if p["short"] else "video", "score": round(p["score"], 2), "why": p["why"],
+             "taken": vid in used and (res["video"] or {}).get("id") != vid}
+            for vid, p in ranked[:6]]
+        if not res["video"] and not res["reason"]:
+            strong = [vid for vid, p in ranked if p["ok"] and vid not in used]
+            if strong:
+                res.update(reason="ambiguous", why="More than one upload fits about equally well, or the "
+                           "best one fits another folder as well. Pick the right one.")
     return out
 
 
-def _all_matches(root: Path, dirs: dict[str, tuple[Path, str]]) -> dict[str, dict]:
+def match_uploads(candidates: list[dict], videos: list[dict]) -> dict[str, dict]:
+    """``{job id: upload}`` for every job that has a sure match. See match_report."""
+    return {jid: r["video"] for jid, r in match_report(candidates, videos).items() if r["video"]}
+
+
+def _match_report(root: Path, dirs: dict[str, tuple[Path, str]], state: dict | None = None) -> dict[str, dict]:
     videos = load_uploads(root)["videos"]
-    if not videos:
-        return {}
+    state = load_state(root) if state is None else state
     cands = []
     for name, (path, _where) in dirs.items():
         m = _JOB_RE.match(name)
@@ -357,9 +627,22 @@ def _all_matches(root: Path, dirs: dict[str, tuple[Path, str]]) -> dict[str, dic
             start = date(int(m[1]), int(m[2]), int(m[3])).isoformat()
         except ValueError:
             continue
-        cands.append({"id": name, "start": start, "title": m[4].replace("_", " "),
-                      "pack": _pack_text(path)})
-    return match_uploads(cands, videos)
+        st = state.get(name) or {}
+        # A URL saved by hand reserves that upload: no other folder may take it.
+        pin = st.get("publish_pin") or _video_id(st.get("publish_url") or "")
+        if not pin and st.get("publish_match") is False:
+            pin = "none"
+        if not videos and not pin:
+            continue
+        pack = _pack_text(path) if videos else ""
+        cands.append({"id": name, "start": start, "title": m[4].replace("_", " "), "pack": pack,
+                      "pin": pin, "links": folder_links(path, pack) if videos and pin != "none" and not pin else [],
+                      "kind": _folder_kind(name, str(st.get("label") or ""))})
+    return match_report(cands, videos) if cands else {}
+
+
+def _all_matches(root: Path, dirs: dict[str, tuple[Path, str]]) -> dict[str, dict]:
+    return {jid: r["video"] for jid, r in _match_report(root, dirs).items() if r["video"]}
 
 
 OPEN_DIR, ARCHIVE_DIR = "01_Open_Jobs", "02_Archive"
@@ -403,7 +686,7 @@ def job_dirs(yt: Path) -> dict[str, tuple[Path, str]]:
 
 def scan_job(folder: Path, state: dict | None = None, video: dict | None = None,
              where: str = "flat", label_rows: list[dict] | None = None,
-             marks: dict[str, str] | None = None) -> dict | None:
+             marks: dict[str, str] | None = None, match: dict | None = None) -> dict | None:
     """Read one video folder into a job record. None if it is not a job folder."""
     m = _JOB_RE.match(folder.name)
     if not m or not folder.is_dir():
@@ -545,6 +828,13 @@ def scan_job(folder: Path, state: dict | None = None, video: dict | None = None,
         "published": ({"id": video["id"], "title": video["title"],
                        "date": video.get("published", ""), "views": video.get("views")}
                       if video and not st.get("publish_url") else None),
+        # Why this upload (or none) is on the job, and what else it could be.
+        "match": {
+            "reason": "url" if st.get("publish_url") else (match or {}).get("reason", "") if video or (match or {}).get("reason") in ("unlinked", "ambiguous") else "",
+            "why": "The published URL was saved by hand." if st.get("publish_url") else (match or {}).get("why", ""),
+            "pin": st.get("publish_pin") or ("none" if st.get("publish_match") is False else ""),
+            "candidates": (match or {}).get("candidates", []),
+        },
         "script": script, "final_export": final_export,
         "thumbnails": thumbs, "thumbnail": st.get("thumbnail") or (thumbs[0] if thumbs else ""),
         # Once live, the cover is the thumbnail YouTube actually shows.
@@ -553,35 +843,50 @@ def scan_job(folder: Path, state: dict | None = None, video: dict | None = None,
     }
 
 
+def _fresh(yt: Path) -> bool:
+    return bool(_cache["jobs"] and _cache["root"] == str(yt)
+                and time.time() - _cache["ts"] < _CACHE_TTL)
+
+
 def list_jobs(root: Path, *, force: bool = False) -> dict:
     """Every job on the NAS, newest first, with the folder-level health of the scan."""
     yt = youtube_root()
-    now = time.time()
-    if (not force and _cache["jobs"] and _cache["root"] == str(yt)
-            and now - _cache["ts"] < _CACHE_TTL):
+    if not force and _fresh(yt):
         jobs = _cache["jobs"]
     else:
-        jobs = []
-        if yt.is_dir():
-            state = load_state(root)
-            dirs = job_dirs(yt)
-            from core import studio                   # here, not at import: studio builds on jobs
-            marks = studio.stage_marks(root)
-            label_rows = labels(root)
-            names = sorted(dirs, reverse=True)
-            matches = _all_matches(root, dirs)
-            _cache["matches"] = matches
-            _cache["dirs"] = dirs
-            for name in names:
-                job = scan_job(dirs[name][0], state, matches.get(name), dirs[name][1], label_rows,
-                               marks.get(name))
-                if job:
-                    jobs.append(job)
-        _cache.update(ts=now, root=str(yt), jobs=jobs)
+        # One scan at a time: callers that waited reuse the result instead of scanning again.
+        with _SCAN_LOCK:
+            if not force and _fresh(yt):
+                jobs = _cache["jobs"]
+            else:
+                jobs = _scan(root, yt)
     return {"root": str(yt), "mounted": yt.is_dir(), "stages": [
         {"id": s, "label": STAGE_LABELS[s]} for s in STAGES], "jobs": jobs,
         "scanned": int(_cache["ts"]), "labels": labels(root),
         "uploads_synced": load_uploads(root)["ts"]}
+
+
+def _scan(root: Path, yt: Path) -> list[dict]:
+    now = time.time()
+    jobs: list[dict] = []
+    if yt.is_dir():
+        state = load_state(root)
+        dirs = job_dirs(yt)
+        from core import studio                   # here, not at import: studio builds on jobs
+        marks = studio.stage_marks(root)
+        label_rows = labels(root)
+        names = sorted(dirs, reverse=True)
+        report = _match_report(root, dirs, state)
+        _cache["matches"] = report
+        _cache["matches_stale"] = False
+        _cache["dirs"] = dirs
+        for name in names:
+            job = scan_job(dirs[name][0], state, (report.get(name) or {}).get("video"), dirs[name][1],
+                           label_rows, marks.get(name), report.get(name))
+            if job:
+                jobs.append(job)
+    _cache.update(ts=now, root=str(yt), jobs=jobs)
+    return jobs
 
 
 def get_job(root: Path, job_id: str) -> dict | None:
@@ -590,10 +895,15 @@ def get_job(root: Path, job_id: str) -> dict | None:
         return None
     if "matches" not in _cache or _cache["root"] != str(youtube_root()):
         list_jobs(root, force=True)
+    state = load_state(root)
+    if _cache.get("matches_stale"):      # uploads or a pin changed: re-pair, without rescanning the folders
+        _cache["matches"] = _match_report(root, _cache.get("dirs") or {}, state)
+        _cache["matches_stale"] = False
     where = (_cache.get("dirs") or {}).get(job_id, (None, "flat"))[1]
     from core import studio
-    return scan_job(folder, load_state(root), (_cache.get("matches") or {}).get(job_id), where, labels(root),
-                    studio.stage_marks(root).get(job_id))
+    match = (_cache.get("matches") or {}).get(job_id)
+    return scan_job(folder, state, (match or {}).get("video"), where, labels(root),
+                    studio.stage_marks(root).get(job_id), match)
 
 
 def job_folder(job_id: str) -> Path | None:
@@ -651,7 +961,21 @@ def list_folder(job_id: str, rel: str = "") -> list[dict] | None:
 
 
 _ALLOWED_FIELDS = {"archived", "pinned", "deadline", "note", "publish_url", "title", "thumbnail",
-                   "publish_match", "label"}
+                   "publish_match", "publish_pin", "label"}
+_MATCH_FIELDS = {"publish_url", "publish_match", "publish_pin"}
+
+
+def _pin_value(val) -> str:
+    """A pin as stored: an 11-character video id, "none", or "" to clear it."""
+    val = str(val or "").strip()
+    if not val or val.lower() == "auto":
+        return ""
+    if val.lower() == "none":
+        return "none"
+    vid = _video_id(val) or (val if re.fullmatch(r"[A-Za-z0-9_-]{11}", val) else "")
+    if not vid:
+        raise ValueError("publish_pin must be a YouTube video id or URL, 'none', or empty")
+    return vid
 
 
 def update_job(root: Path, job_id: str, changes: dict) -> dict:
@@ -683,6 +1007,16 @@ def update_job(root: Path, job_id: str, changes: dict) -> dict:
                 raise ValueError(f"unknown label {val!r}")
             if key == "deadline" and val:
                 datetime.strptime(str(val), "%Y-%m-%d")      # raises ValueError if malformed
+            if key == "publish_pin":
+                val = _pin_value(val)
+                if val:
+                    st.pop("publish_match", None)      # the pin is the newer word
+                    for other, o in state.items():     # one upload, one job
+                        if other != job_id and val != "none" and isinstance(o, dict) \
+                                and o.get("publish_pin") == val:
+                            o.pop("publish_pin", None)
+            if key in _MATCH_FIELDS:
+                _cache["matches_stale"] = True
             if val is None or val == "":
                 st.pop(key, None)
             else:

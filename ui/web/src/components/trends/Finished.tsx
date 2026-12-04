@@ -21,11 +21,12 @@ interface DoneResp {
   }
 }
 
-function useDone() {
+function useDone(enabled = true) {
   return useQuery({
     queryKey: ['trend-done'],
     queryFn: () => api.get<DoneResp>('/api/v1/trends/done'),
     refetchInterval: 30000,
+    enabled,
   })
 }
 
@@ -110,7 +111,7 @@ export function DoneBanner({ onOpenFinished }: { onOpenFinished: () => void }) {
 }
 
 export function FinishedDrawer({ open, onClose, onOpenIdea }: { open: boolean; onClose: () => void; onOpenIdea: (id: number) => void }) {
-  const q = useDone()
+  const q = useDone(open)
   const f = q.data?.finished
   return (
     <Drawer open={open} onClose={onClose} title="Finished">

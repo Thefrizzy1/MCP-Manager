@@ -344,7 +344,9 @@ def run_session(cfg: dict, prompt: str, cwd: Path, out: Path, *, allowed: list[s
 
 
 def write_mcp_config(cfg: dict, run_dir: Path) -> Path:
-    server: dict = {"type": "http", "url": cfg["plutus_mcp"]}
+    # Optional "plutus_mcp_sessions": a slimmer endpoint (a profile such as /mcp/p/workers) for the
+    # sessions only. It must serve every tool the workers are allowed to call. Unset = the full one.
+    server: dict = {"type": "http", "url": cfg.get("plutus_mcp_sessions") or cfg["plutus_mcp"]}
     if os.getenv("PLUTUS_MCP_TOKEN"):
         server["headers"] = {"Authorization": "Bearer " + os.environ["PLUTUS_MCP_TOKEN"]}
     path = run_dir / "mcp.json"

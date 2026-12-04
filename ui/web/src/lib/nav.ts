@@ -12,6 +12,7 @@ import {
   Satellite,
   FolderOpen,
   Settings,
+  ListChecks,
   type LucideIcon,
 } from 'lucide-react'
 
@@ -63,6 +64,8 @@ export const NAV_GROUPS: NavGroup[] = [
       { id: 'agents', label: 'Runs', icon: ScrollText },
       // The full radar: signals, scoring, Idea Studio. Models is the short view.
       { id: 'trends', label: 'Trend Radar', icon: Satellite },
+      // What is built and what is still to build.
+      { id: 'roadmap', label: 'Roadmap', icon: ListChecks },
     ],
   },
 ]
