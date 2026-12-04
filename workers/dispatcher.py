@@ -117,6 +117,12 @@ def run_one(cfg: dict, machine: str) -> str:
         return "failed"
     res = lab.session_outcome(out)
     text = str(res.get("result") or "").strip()
+    if res.get("is_error") and ("authenticate" in text.lower() or "oauth" in text.lower()):
+        # Not the task's fault: hand it back and wait, so it runs once someone has signed in again.
+        finish("queued", reason="Claude sign-in on the server has expired; waiting for a new sign-in")
+        lab.log("claude sign-in expired; sleeping 30 min")
+        time.sleep(1800)
+        return "limit"
     if res.get("is_error") or not text:
         finish("failed", reason=(text or "the session ended without an answer")[:800])
         return "failed"

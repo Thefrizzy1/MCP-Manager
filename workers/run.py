@@ -83,12 +83,17 @@ def shift(worker: str) -> int:
         return 1
     res = lab.session_outcome(out)
     summary = str(res.get("result") or "").strip()
-    # The session's last paragraph is its hand-over; keep it for the next shift.
-    if summary:
+    failed = bool(res.get("is_error")) or not summary
+    # The session's last paragraph is its hand-over; keep it for the next shift (an error is not one).
+    if summary and not failed:
         with notes.open("a") as fh:
             fh.write(f"\n### {dt.date.today().isoformat()}\n{summary[-1500:]}\n")
-    if res.get("is_error") or not summary:
-        say("Shift ended without a result; see the run log on the server.", False)
+    if failed:
+        if "authenticate" in summary.lower() or "oauth" in summary.lower() or "/login" in summary.lower():
+            # Nothing can run until someone signs in again: say so where the owner looks.
+            say("Claude sign-in on this server has expired. Sign in again there (claude, then /login).", False)
+        else:
+            say("Shift ended without a result; see the run log on the server.", False)
         return 1
     say(summary.splitlines()[-1][:280] if summary else "Round finished", False)   # closes the round on its timeline
     return 0
