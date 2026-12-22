@@ -246,3 +246,78 @@ def test_export_lengths_skip_camera_files_and_takes(tmp_path):
     cache: dict = {}
     assert jobs.export_lengths(tmp_path, cache, probe=lambda p: 612.3) == [612.3] and len(cache) == 1
     assert jobs.export_lengths(tmp_path, cache, probe=lambda p: 1 / 0) == [612.3]       # measured once
+
+
+def test_a_task_comes_with_its_full_instructions_so_any_machine_can_run_it(tmp_path, monkeypatch):
+    from mcp.server.fastmcp import FastMCP
+    import tools.studio as mod
+    monkeypatch.setattr(mod, "_ROOT", tmp_path)
+    m = FastMCP("t")
+    mod.register_studio_tools(m)
+
+    def call(**args):
+        res = asyncio.run(m.call_tool("studio_next_task", {"params": args}))
+        return json.loads((res[0] if isinstance(res, tuple) else res)[0].text)
+    studio.post(tmp_path, studio.task_thread("desk_models", "channel"), "user", "what is queued?")
+    studio.add_task(tmp_path, "channel", "desk_models", "what is queued?")
+    studio.add_task(tmp_path, "20261201_Video", "research", "look into it")
+    studio.edit_start(tmp_path, "20261201_Video", "macbook")
+    studio.add_task(tmp_path, "20261201_Video", "edit", "cut", target="macbook")
+    # A laptop takes conversations only, and never a hands-on turn even when it asks for one.
+    got = call(agents_json="[]", machine="macbook", with_session=True, kinds_json='["desk_models", "chat", "edit"]')
+    assert got["kind"] == "desk_models" and got["agent"] == "workflow_maker"
+    s = got["session"]
+    assert "# Workflow Maker" in s["prompt"] and "Owner: what is queued?" in s["prompt"]
+    assert "mcp__plutus__lab_queue" in s["allowed"] and s["timeout_min"] > 0
+    assert call(agents_json="[]", machine="macbook", with_session=True, kinds_json='["desk_models", "chat", "edit"]') == {}
+    # A server takes everything else.
+    assert call(agents_json="[]", machine="gpu-server", with_session=True)["kind"] == "research"
+
+
+def test_a_node_runs_an_agent_task_and_hands_it_back_when_claude_is_signed_out(monkeypatch, tmp_path):
+    import plutus_node as node
+    monkeypatch.setenv("PLUTUS_NODE_CONFIG", str(tmp_path / "node.json"))
+    monkeypatch.setattr(node, "claude_bin", lambda cfg: "/x/claude")
+    monkeypatch.setattr(node, "_EDIT", {"probe": (0.0, False), "opened": 0.0, "no_claude": (0.0, ""), "told": ""})
+    calls = []
+    task = {"id": 7, "kind": "chat", "agent": "manager", "job": "channel",
+            "session": {"prompt": "be the manager", "allowed": ["mcp__plutus__jobs_get"], "timeout_min": 5, "model": ""}}
+
+    def plutus(cfg, tool, args=None, timeout=40):
+        calls.append((tool, args))
+        return json.dumps(task) if tool == "studio_next_task" else "ok"
+    monkeypatch.setattr(node, "plutus", plutus)
+    said = {"stdout": json.dumps({"is_error": False, "result": "Two videos are open."})}
+
+    class Done:
+        stderr = ""
+
+        @property
+        def stdout(self):
+            return said["stdout"]
+    seen = {}
+
+    def run(cmd, **kw):
+        seen.update(cmd=cmd, prompt=kw.get("input"))
+        return Done()
+    monkeypatch.setattr(node.subprocess, "run", run)
+    cfg = dict(node.DEFAULTS, machine="macbook")
+    assert node.agent_tick(cfg) == 1.0
+    assert calls[-1] == ("studio_finish_task", {"task_id": 7, "status": "done", "result": "Two videos are open."})
+    assert seen["prompt"] == "be the manager" and "be the manager" not in seen["cmd"]       # on stdin, not on the command line
+    assert "Bash" in seen["cmd"][seen["cmd"].index("--disallowedTools") + 1]
+    said["stdout"] = json.dumps({"is_error": True, "result": "Not logged in · Please run /login"})
+    node.agent_tick(cfg)
+    assert calls[-1][1]["status"] == "queued" and "not signed in" in calls[-1][1]["reason"]
+    assert node.agent_tick(cfg) == 30.0 and calls[-1][0] == "studio_finish_task"            # it waits before asking again
+
+
+def test_the_menu_helper_only_takes_shortcuts_it_understands():
+    import resolve_ui as ui
+    for bad in ("", "hyper+b", "cmd+notakey", 'cmd+"'):
+        with pytest.raises(RuntimeError):
+            ui.key(bad)
+    with pytest.raises(RuntimeError, match="whole path"):
+        ui.menu_click(["File"])
+    names = [t["name"] for t in ui.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]]
+    assert names == ["menu_list", "menu_click", "key"]

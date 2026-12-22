@@ -67,6 +67,8 @@ DEFAULTS = {
     "resolve_mcp": {},                  # the DaVinci MCP server: {"command", "args", "env"}; {} = from ~/.claude.json
     "videos_dir": "",                   # where the open video folders are on this computer (the mounted share)
     "edit_minutes": 60,                 # longest one turn of the editor may take
+    "agents": "auto",                   # run the studio's agents here: "auto" = when a Claude CLI is found
+    "agent_kinds": [],                  # which kinds of task; [] = conversations on a Mac or PC, everything on Linux
 }
 WIN = platform.system() == "Windows"
 MAC = platform.system() == "Darwin"
@@ -671,66 +673,98 @@ def job_folder_here(cfg: dict, job: str) -> str:
     return ""
 
 
+NO_BUILTINS = "Bash,Read,Glob,Grep,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task"
+
+
+def claude_session(cfg: dict, prompt: str, work: Path, servers: dict, allowed: list[str], minutes: int,
+                   resume: str = "", model: str = "", deny: str = "") -> dict:
+    """Run one unattended Claude session and return what it printed as a dict (``is_error``, ``result``,
+    ``session_id``). It may use only the MCP tools in ``allowed``: no shell, no files, no web of its own.
+    The prompt goes in on stdin, because it can be longer than a command line may be."""
+    work.mkdir(parents=True, exist_ok=True)
+    conf = work / "mcp.json"
+    conf.unlink(missing_ok=True)
+    # It holds the Plutus token: private from the moment it exists.
+    with os.fdopen(os.open(conf, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as fh:
+        json.dump({"mcpServers": servers}, fh)
+    cmd = [claude_bin(cfg), "-p", "--output-format", "json", "--mcp-config", str(conf), "--strict-mcp-config",
+           "--allowedTools", ",".join(allowed), "--disallowedTools", NO_BUILTINS + ("," + deny if deny else "")]
+    if resume:
+        cmd += ["--resume", resume]
+    if model:
+        cmd += ["--model", model]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC")) and k != "PLUTUS_MCP_TOKEN"}
+    try:
+        r = subprocess.run(cmd, cwd=str(work), env=env, input=prompt, capture_output=True, text=True, timeout=minutes * 60)
+    except subprocess.TimeoutExpired:
+        return {"is_error": True, "timed_out": True, "result": f"I stopped after {minutes} minutes on this step."}
+    except OSError as e:
+        return {"is_error": True, "result": f"Claude could not be started here: {e}"}
+    (work / "last.json").write_text(r.stdout[-200000:])
+    for start in (0, r.stdout.find("\n{") + 1):
+        try:
+            data = json.loads(r.stdout[start:])
+            if isinstance(data, dict):
+                return data
+        except ValueError:
+            continue
+    return {"is_error": True, "result": (r.stderr or r.stdout or "the session ended without an answer").strip()[-600:]}
+
+
+def plutus_server(cfg: dict) -> dict:
+    server: dict = {"type": "http", "url": cfg["plutus_mcp"]}
+    if os.getenv("PLUTUS_MCP_TOKEN"):
+        server["headers"] = {"Authorization": "Bearer " + os.environ["PLUTUS_MCP_TOKEN"]}
+    return server
+
+
+def trouble(res: dict) -> str:
+    """'login', 'limit' or '' for a session that failed for a reason that is not the task's fault."""
+    if not res.get("is_error"):
+        return ""
+    low = str(res.get("result") or "").lower()
+    if "not logged in" in low or "/login" in low or "authenticate" in low or "oauth" in low:
+        return "login"
+    if res.get("api_error_status") == 429 or "usage limit" in low or "limit reached" in low:
+        return "limit"
+    return ""
+
+
 def run_edit_turn(cfg: dict, turn: dict) -> dict:
     """One turn of the editor as a Claude session. Returns what to report: ok, text, session, again."""
     job = turn["task"]["job"]
     folder = job_folder_here(cfg, job)
     work = state_dir() / "edits" / re.sub(r"[^\w .-]+", "_", job)
     work.mkdir(parents=True, exist_ok=True)
-    plutus_server: dict = {"type": "http", "url": cfg["plutus_mcp"]}
-    if os.getenv("PLUTUS_MCP_TOKEN"):
-        plutus_server["headers"] = {"Authorization": "Bearer " + os.environ["PLUTUS_MCP_TOKEN"]}
-    conf = work / "mcp.json"
-    conf.unlink(missing_ok=True)
-    # It holds the Plutus token: private from the moment it exists.
-    with os.fdopen(os.open(conf, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as fh:
-        json.dump({"mcpServers": {"plutus": plutus_server, "davinci-resolve": {"type": "stdio", **resolve_mcp(cfg)}}}, fh)
+    servers = {"plutus": plutus_server(cfg), "davinci-resolve": {"type": "stdio", **resolve_mcp(cfg)}}
+    ui = HERE / "resolve_ui.py"
+    if MAC and ui.is_file():                        # what scripting cannot reach: DaVinci's own menus and shortcuts
+        servers["resolve-ui"] = {"type": "stdio", "command": sys.executable, "args": [str(ui)]}
     prompt = turn["prompt"].replace("{folder}", folder or "(not connected on this computer: say so, and ask for the share to be connected)")
-    allowed = list(turn.get("allowed") or []) + ["mcp__davinci-resolve"]
+    allowed = list(turn.get("allowed") or []) + ["mcp__davinci-resolve"] + (["mcp__resolve-ui"] if "resolve-ui" in servers else [])
+    # None of DaVinci's own script-running tools: an unattended session must not do more than edit.
+    deny = ("mcp__davinci-resolve__script_plugin,mcp__davinci-resolve__fuse_plugin,mcp__davinci-resolve__dctl,"
+            "mcp__davinci-resolve__setup")
 
     def session(resume: str) -> dict:
-        # Only what is listed may be used: DaVinci and a few Plutus tools. No shell, no reading or writing
-        # files on this computer (DaVinci imports media by its path, documents go through Plutus), no web,
-        # and none of DaVinci's own script-running tools: an unattended session must not do more than edit.
-        # The prompt goes in on stdin: it can be longer than a command line may be.
-        cmd = [claude_bin(cfg), "-p", "--output-format", "json",
-               "--mcp-config", str(conf), "--strict-mcp-config", "--allowedTools", ",".join(allowed),
-               "--disallowedTools", "Bash,Read,Glob,Grep,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task,"
-               "mcp__davinci-resolve__script_plugin,mcp__davinci-resolve__fuse_plugin,mcp__davinci-resolve__dctl,"
-               "mcp__davinci-resolve__setup"]
-        if resume:
-            cmd += ["--resume", resume]
-        if MODEL_FLAG.get(turn.get("model", "")):
-            cmd += ["--model", MODEL_FLAG[turn["model"]]]
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC")) and k != "PLUTUS_MCP_TOKEN"}
-        try:
-            r = subprocess.run(cmd, cwd=str(work), env=env, input=prompt, capture_output=True, text=True,
-                               timeout=int(cfg["edit_minutes"]) * 60)
-        except subprocess.TimeoutExpired:
-            return {"is_error": True, "result": f"I stopped after {cfg['edit_minutes']} minutes on this step. Tell me to carry on, or what to change."}
-        (work / "last.json").write_text(r.stdout[-200000:])
-        for start in (0, r.stdout.find("\n{") + 1):
-            try:
-                data = json.loads(r.stdout[start:])
-                if isinstance(data, dict):
-                    return data
-            except ValueError:
-                continue
-        return {"is_error": True, "result": (r.stderr or r.stdout or "the session ended without an answer").strip()[-600:]}
+        res = claude_session(cfg, prompt, work, servers, allowed, int(cfg["edit_minutes"]), resume,
+                             MODEL_FLAG.get(turn.get("model", ""), ""), deny)
+        if res.get("timed_out"):
+            res["result"] += " Tell me to carry on, or what to change."
+        return res
 
     res = session(turn.get("resume", ""))
     text = str(res.get("result") or "").strip()
     if turn.get("resume") and res.get("is_error") and re.search(r"no conversation found|session.*(not found|does not exist)", text, re.I):
         res = session("")                           # the old session is gone here: start from the log
         text = str(res.get("result") or "").strip()
-    low = text.lower()
-    if res.get("is_error") and ("not logged in" in low or "/login" in low or "authenticate" in low or "oauth" in low):
+    if trouble(res) == "login":
         how = f'Open a terminal on this computer and run:  "{claude_bin(cfg)}" /login'
         _EDIT["no_claude"] = (time.time() + 60, "Claude is not signed in here. " + how)
         first = _EDIT["told"] != "login"
         _EDIT["told"] = "login"
         return {"ok": False, "again": True, "text": ("Claude is not signed in on this computer, so I cannot start. " + how) if first else ""}
-    if res.get("is_error") and (res.get("api_error_status") == 429 or "usage limit" in low or "limit reached" in low):
+    if trouble(res) == "limit":
         _EDIT["no_claude"] = (time.time() + 900, "The Claude usage limit is reached. I carry on when it resets.")
         first = _EDIT["told"] != "limit"
         _EDIT["told"] = "limit"
@@ -791,6 +825,60 @@ def edit_loop(cfg: dict) -> None:
         time.sleep(wait)
 
 
+# ── the studio's agents: conversations and work that only need the Plutus tools ──
+def agent_kinds(cfg: dict) -> list[str]:
+    """Which kinds of task this node takes. A laptop or desktop answers conversations; a server does everything."""
+    return list(cfg.get("agent_kinds") or ([] if not (MAC or WIN) else ["chat", "intake", "desk_models", "desk_film", "desk_thumbs"]))
+
+
+def agent_tick(cfg: dict) -> float:
+    """Take one agent task from the server, run it as a session here, report it. Returns seconds until the next look."""
+    if time.time() < _EDIT["no_claude"][0]:
+        return 30.0                                 # signed out or out of usage: asked again in a while
+    raw = plutus(cfg, "studio_next_task", {"agents_json": "[]", "machine": cfg["machine"], "with_session": True,
+                                           "kinds_json": json.dumps(agent_kinds(cfg))})
+    task = json.loads(raw or "{}")
+    if not task or not task.get("session"):
+        return 6.0
+    sess = task["session"]
+    log(f"agent: task {task['id']} ({task['kind']}) for {task['agent']}")
+    res = claude_session(cfg, sess["prompt"], state_dir() / "agents" / f"{task['id']:06d}-{task['kind']}",
+                         {"plutus": plutus_server(cfg)}, sess["allowed"], int(sess.get("timeout_min") or 20), model=sess.get("model", ""))
+    text = str(res.get("result") or "").strip()
+    why = trouble(res)
+    if why:                                         # not the task's fault: hand it back, another machine may take it
+        _EDIT["no_claude"] = (time.time() + (60 if why == "login" else 900),
+                              "Claude is not signed in here." if why == "login" else "The Claude usage limit is reached.")
+        out = {"status": "queued", "reason": ("Claude is not signed in on " if why == "login" else "Claude usage limit reached on ") + cfg["machine"]}
+    elif res.get("is_error") or not text:
+        out = {"status": "failed", "reason": (text or "the session ended without an answer")[:800]}
+    else:
+        m = re.search(r"^NOT REQUIRED:\s*(.+)$", text, re.M)
+        out = {"status": "not_required", "reason": m.group(1).strip()[:800]} if m else {"status": "done", "result": text[-6000:]}
+    for attempt in range(4):
+        try:
+            plutus(cfg, "studio_finish_task", {"task_id": task["id"], **out})
+            break
+        except Exception as e:                      # noqa: BLE001
+            log(f"agent: could not report task {task['id']} (try {attempt + 1}): {e}")
+            time.sleep(5 * (attempt + 1))
+    return 1.0
+
+
+def agent_loop(cfg: dict) -> None:
+    while True:
+        try:
+            wait = agent_tick(cfg)
+        except Exception as e:                      # noqa: BLE001 - keep looking
+            log(f"agent: could not reach Plutus or finish the round: {e}")
+            wait = 30.0
+        time.sleep(wait)
+
+
+def hosts_agents(cfg: dict) -> bool:
+    return cfg["agents"] is True or (cfg["agents"] == "auto" and bool(claude_bin(cfg)))
+
+
 def hosts_editor(cfg: dict) -> bool:
     return cfg["edit"] is True or (cfg["edit"] == "auto" and bool(resolve_app()))
 
@@ -847,6 +935,9 @@ def run(cfg: dict, once: bool = False) -> int:
     if hosts_editor(cfg) and not once:
         threading.Thread(target=edit_loop, args=(cfg,), daemon=True).start()
         log("the Senior Editor can work here (DaVinci Resolve is installed)")
+    if hosts_agents(cfg) and not once:
+        threading.Thread(target=agent_loop, args=(cfg,), daemon=True).start()
+        log("the studio's agents can work here (" + (", ".join(agent_kinds(cfg)) or "every kind of task") + ")")
     while True:
         try:
             if not described and cfg["report"] and (cfg["name"] or cfg["role"] or cfg["can"] or cfg["form"]):

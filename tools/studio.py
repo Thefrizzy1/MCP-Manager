@@ -32,17 +32,28 @@ def register_studio_tools(mcp: FastMCP, *, allow: "set[str] | None" = None):
         model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
         agents_json: str = Field(..., description="JSON list of agent ids this dispatcher can run")
         machine: str = Field(default="", description="Machine id the work will run on")
+        kinds_json: str = Field(default="", description="JSON list of task kinds to take; empty = any (never a hands-on edit turn)")
+        with_session: bool = Field(default=False, description=(
+            "true = also return what is needed to run it: prompt, allowed tools, timeout_min, model. "
+            "With it, an empty agents_json means every agent."))
 
     @mcp.tool(name="studio_next_task", annotations={"readOnlyHint": False, "destructiveHint": False})
     async def studio_next_task(params: NextInput) -> str:
         """Dispatcher: the next task one of these agents can start, as JSON ({} when there is none). It is marked running."""
-        agents = json.loads(params.agents_json)
-        from core import fleet
-        off = {w["id"] for w in fleet.workers(_ROOT) if not w["enabled"]}
-        task = studio.next_task(_ROOT, [a for a in agents if a not in off], params.machine)
+        from core import agent_brief, fleet
+        agents = json.loads(params.agents_json or "[]")
+        if params.with_session:
+            agents = [a for a in (agents or list(agent_brief.TOOLS)) if a in agent_brief.TOOLS]
+        kinds = [k for k in json.loads(params.kinds_json or "[]") if k != "edit"] or None
+        workers = fleet.workers(_ROOT)
+        off = {w["id"] for w in workers if not w["enabled"]}
+        task = studio.next_task(_ROOT, [a for a in agents if a not in off], params.machine, kinds=kinds)
         if task:
             talk = task["kind"] == "chat" or task["kind"].startswith("desk_")
             task["thread"] = studio.thread(_ROOT, studio.task_thread(task["kind"], task["job"]), limit=14) if talk else []
+            if params.with_session:
+                model = next((w["model"] for w in workers if w["id"] == task["agent"]), "")
+                task["session"] = agent_brief.session(task, agent_brief.MODEL_FLAG.get(model, ""))
         return json.dumps(task)
 
     class FinishInput(BaseModel):

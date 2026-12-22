@@ -45,8 +45,13 @@ These are the owner's standing rules. `Agents/SENIOR EDITOR.md` in the library m
   it belongs to. The camera's own sound is not used once the microphone is in sync.
 - **One timeline per cut**: `Main` is the cut. A copy before a large change is named
   `Main v2`, `Main v3`; older copies stay in `Timelines`, nowhere else.
-- What scripting cannot do (fine trims by feel, some effect and audio settings), say so and tell
-  the owner the exact clicks, rather than approximating it silently.
+- What scripting cannot do: on a Mac you also have DaVinci's own menus and shortcuts
+  (`menu_list`, `menu_click`, `key` of the resolve-ui tools). Use them for what is only a menu
+  entry or a shortcut: look at the menu first, set the playhead and the selection with the
+  scripting tools, click, then check with the scripting tools that it did what you meant, and
+  say in the chat what you clicked. What neither reaches (fine trims by feel, dragging in the
+  viewer, some effect and audio settings such as ducking), say so and tell the owner the exact
+  clicks, rather than approximating it silently.
 
 ## The edit log
 After every turn that changed something, add to the log with `edit_log`: what you did, what the

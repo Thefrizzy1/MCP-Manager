@@ -14,7 +14,7 @@ swiftc -O "$here/film_mic.swift" -o "$new/MacOS/film_mic"
 swiftc -O "$here/film_eos.swift" -o "$new/MacOS/film_eos"
 swiftc -O "$here/film_cam.swift" -o "$new/MacOS/film_cam"
 swiftc -O "$here/film_words.swift" -o "$new/MacOS/film_words"
-cp "$here/film_station.py" "$here/film_sync.py" "$here/film_station.html" "$here/plutus_node.py" "$new/Resources/"
+cp "$here/film_station.py" "$here/film_sync.py" "$here/film_station.html" "$here/plutus_node.py" "$here/resolve_ui.py" "$new/Resources/"
 
 cat > "$tmp/icon.swift" <<'SWIFT'
 import AppKit

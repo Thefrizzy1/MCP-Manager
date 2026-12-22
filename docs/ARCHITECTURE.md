@@ -167,6 +167,7 @@ core/                Cross-cutting logic, deliberately UI/transport-agnostic.
     fleet.py               Machines (they report in) and workers (roles + abilities).
     calendar_feed.py       The subscribable iCalendar feed and its added entries.
     studio.py              Tasks per video, chat threads and agent runs (SQLite).
+    agent_brief.py         Each agent's tools, time limit and full instructions for a task, built on the server.
     node_jobs.py           The queue of work for machines, work hours, wake planning.
     prompter.py            Teleprompter scripts, uploads and the remote-control link.
     station.py             The link between a film station (the node on the Mac) and the Film page.
