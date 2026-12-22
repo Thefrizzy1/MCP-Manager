@@ -35,6 +35,10 @@ button{cursor:pointer}button:hover{border-color:var(--ink-3)}button:active{trans
 .steps i{display:block;height:6px;border-radius:3px;background:var(--border);margin-bottom:3px}
 .steps .d i{background:var(--ok)}.steps .n i{background:var(--accent)}.steps .n{color:var(--ink)}
 .empty{padding:16px;color:var(--ink-3);text-align:center}
+.take.done{display:block;padding:7px 14px;cursor:pointer}.take.done:hover{background:var(--bg)}
+.doneline{display:flex;align-items:center;gap:8px;font-size:12.5px;min-width:0}.doneline small{color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.doneline span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tick{color:var(--ok);font-weight:700}.take.done .grid{margin-top:8px}
 label.check{display:flex;grid-template-columns:none;align-items:center;gap:8px;font-size:13px;color:var(--ink);cursor:pointer}
 label.check input{width:16px;min-height:16px;height:16px;padding:0;accent-color:var(--accent)}
 #go:disabled{background:var(--border-strong);border-color:var(--border-strong);color:var(--ink-3);opacity:1}
@@ -106,23 +110,30 @@ async function scripts(){
     ...(s.uploads.length?[group('On Plutus',s.uploads.map(u=>new Option(u.name,'upload:'+u.id)))]:[]))
   if([...sel.options].some(o=>o.value==was))sel.value=was
 }
+const openTakes=new Set()
 function take(t){
+  const acts=(row,list)=>{const g=el('div','grid');g.style.setProperty('--n',list.length)
+    for(const [name,what] of list){const x=el('button','',name);x.onclick=e=>{e.stopPropagation();if(what=='forget'&&!confirm(t.state=='done'?'Delete this take and its exported video from the folder? It cannot be brought back.':'Delete this take from this Mac? It cannot be brought back.'))return;act(x,()=>post(what,{id:t.id}))};g.append(x)}
+    row.append(g)}
+  if(t.state=='done'){
+    const row=el('div','take done'),f=(t.done[0]||{}).file||'',parts=f.split('/')
+    const line=el('div','doneline');line.append(el('span','tick','✓'),el('strong','',t.id.slice(11,16).replace('-',':')),el('span','',parts.slice(-3,-2)[0]||t.video),el('small','',parts.slice(-1)[0]||''))
+    row.append(line);row.onclick=()=>{openTakes.has(t.id)?openTakes.delete(t.id):openTakes.add(t.id);drawn='';tick()}
+    if(openTakes.has(t.id))acts(row,[['Export again','again'],['Delete take','forget']])
+    return row
+  }
   const row=el('div','take'),a=el('div'),b=el('div'),s=el('div','steps')
   a.append(el('strong','',t.id.slice(5,10)+' '+t.id.slice(11,16).replace('-',':')),el('small','',t.seconds?clock(t.seconds):''))
-  b.append(el('div','',t.video),el('small','',t.note||(t.done.length?t.done.map(d=>d.file.split('/').slice(-2).join('/')).join(', '):t.state=='recording'?'Recording':t.state=='waiting'?'Ready to export: Export this take fetches the clip, syncs it and puts it on the NAS':'Working…')))
+  b.append(el('div','',t.video),el('small','',t.note||(t.state=='recording'?'Recording':t.state=='waiting'?'Ready to export: Export this take fetches the clip, syncs it and puts it on the NAS':'Working…')))
   const at=STEPS.findIndex(x=>x[0]==t.state)
-  STEPS.forEach(([,name],i)=>{const c=el('div',t.state=='done'||i<at?'d':i==at?'n':'');c.append(el('i'),document.createTextNode(i==at&&t.progress?t.progress+'%':name));s.append(c)})
+  STEPS.forEach(([,name],i)=>{const c=el('div',i<at?'d':i==at?'n':'');c.append(el('i'),document.createTextNode(name));s.append(c)})
   row.append(a,b,s)
-  if(at>=0&&t.state!='done'){
+  if(at>=0){
     const DO={importing:'Copying the clip from the camera',syncing:'Lining the microphone up with the picture',delivering:'Putting it in the folder on the NAS',transcribing:'Writing the transcript'}
     const bar=el('div','bar'),fill=el('b');fill.style.width=Math.round((at+(t.progress||0)/100)/(STEPS.length-1)*100)+'%';bar.append(fill)
     row.append(bar,el('div','doing',(DO[t.state]||'Working')+(t.progress?' · '+t.progress+'%':'')+' (step '+(at+1)+' of '+(STEPS.length-1)+')'))
   }
-  if(t.state=='waiting'){
-    const two=el('div','grid');two.style.setProperty('--n',3)
-    for(const [name,what] of [['Export this take','retry'],['Voiceover only, no camera','sound-only'],['Delete take','forget']]){const x=el('button','',name);x.onclick=()=>{if(what=='forget'&&!confirm('Delete this take from this Mac? It cannot be brought back.'))return;act(x,()=>post(what,{id:t.id}))};two.append(x)}
-    row.append(two)
-  }
+  if(t.state=='waiting')acts(row,[['Export this take','retry'],['Voiceover only, no camera','sound-only'],['Delete take','forget']])
   return row
 }
 let running=false
@@ -137,7 +148,7 @@ async function tick(){
     $('tally').hidden=!s.recording;$('tally').textContent='REC '+clock(s.seconds)
     $('video').disabled=$('mic').disabled=s.recording
     for(const k of ['video','mic'])if(s[k]&&$(k).value!=s[k]&&document.activeElement!=$(k)&&[...$(k).options].some(o=>o.value==s[k]))$(k).value=s[k]
-    const k={ready:['ok',(c.model||'Camera')+' ready'],blocked:['bad',c.why||c.model+' cannot record now'],'no live view':['warn',(c.model||'Camera')+' connected, live view is off'],'not allowed':['warn','Record button not allowed yet'],closed:c.feed?['ok','Camera connected (webcam service)']:c.cable?['warn','Camera on the cable. Open EOS Utility to start it from here']:['bad','Camera not connected']}[c.state]||['','Camera…']
+    const k={ready:['ok',(c.model||'Camera')+' ready'],blocked:['bad',c.why||c.model+' cannot record now'],'no live view':['warn',(c.model||'Camera')+' connected, live view is off'],'not allowed':['warn','Record button not allowed yet'],busy:['warn',c.why||'The camera is busy or asleep'],closed:c.feed?['ok','Camera connected (webcam service)']:c.cable?['warn','Camera on the cable. Open EOS Utility to start it from here']:['bad','Camera not connected']}[c.state]||['','Camera…']
     if(s.rolling)k[0]='ok',k[1]='● Camera rolling';else if(s.recording&&s.steps.camera)k[0]='bad',k[1]='CAMERA NOT ROLLING: press record on it'
     $('camdot').className='dot '+k[0];$('camtext').textContent=k[1]+(s.card?' · card in the reader':'')
     const sk=JSON.stringify(s.steps)+s.recording;if(sk!=stepsDrawn){stepsDrawn=sk;$('steps').replaceChildren(...Object.entries({camera:'Start the camera with Record',fetch:'Fetch the clip from the camera',sync:'Sync the microphone to the clip',words:'Write a transcript'}).map(([id,name])=>{const l=el('label','check'),c=el('input');c.type='checkbox';c.checked=s.steps[id];c.disabled=s.recording;c.onchange=()=>act(null,()=>post('step',{name:id,on:c.checked}));l.append(c,document.createTextNode(name));return l}))}

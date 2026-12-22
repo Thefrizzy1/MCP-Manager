@@ -1,0 +1,194 @@
+{
+  "Name": "Plutus Film",
+  "Version": "1.0.0.0",
+  "Author": "Plutus",
+  "Description": "Record and steer the teleprompter of the Plutus film station.",
+  "Category": "Plutus Film",
+  "CategoryIcon": "img/plugin",
+  "Icon": "img/plugin",
+  "CodePath": "plugin.html",
+  "SDKVersion": 2,
+  "Software": {
+    "MinimumVersion": "6.0"
+  },
+  "OS": [
+    {
+      "Platform": "mac",
+      "MinimumVersion": "12"
+    }
+  ],
+  "Actions": [
+    {
+      "UUID": "com.plutus.film.record",
+      "Name": "Record",
+      "Tooltip": "Start and stop a take. Red with the running time while it records.",
+      "Icon": "img/record",
+      "States": [
+        {
+          "Image": "img/record",
+          "TitleAlignment": "bottom",
+          "FontSize": 11
+        },
+        {
+          "Image": "img/recording",
+          "TitleAlignment": "bottom",
+          "FontSize": 11
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true
+    },
+    {
+      "UUID": "com.plutus.film.toggle",
+      "Name": "Teleprompter play / pause",
+      "Tooltip": "Start and pause the teleprompter.",
+      "Icon": "img/play",
+      "States": [
+        {
+          "Image": "img/play",
+          "TitleAlignment": "bottom",
+          "FontSize": 11
+        },
+        {
+          "Image": "img/pause",
+          "TitleAlignment": "bottom",
+          "FontSize": 11
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true
+    },
+    {
+      "UUID": "com.plutus.film.back",
+      "Name": "Replay this part",
+      "Tooltip": "Back to the start of the part being read.",
+      "Icon": "img/back",
+      "States": [
+        {
+          "Image": "img/back",
+          "TitleAlignment": "bottom",
+          "FontSize": 10
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true
+    },
+    {
+      "UUID": "com.plutus.film.next",
+      "Name": "Next part",
+      "Tooltip": "Jump to the next part of the script.",
+      "Icon": "img/next",
+      "States": [
+        {
+          "Image": "img/next",
+          "TitleAlignment": "bottom",
+          "FontSize": 10
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true
+    },
+    {
+      "UUID": "com.plutus.film.restart",
+      "Name": "From the top",
+      "Tooltip": "Back to the start of the script.",
+      "Icon": "img/restart",
+      "States": [
+        {
+          "Image": "img/restart",
+          "TitleAlignment": "bottom",
+          "FontSize": 10
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true
+    },
+    {
+      "UUID": "com.plutus.film.slower",
+      "Name": "Slower",
+      "Tooltip": "Teleprompter slower.",
+      "Icon": "img/slower",
+      "States": [
+        {
+          "Image": "img/slower",
+          "TitleAlignment": "bottom",
+          "FontSize": 10
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true
+    },
+    {
+      "UUID": "com.plutus.film.faster",
+      "Name": "Faster",
+      "Tooltip": "Teleprompter faster.",
+      "Icon": "img/faster",
+      "States": [
+        {
+          "Image": "img/faster",
+          "TitleAlignment": "bottom",
+          "FontSize": 10
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true
+    },
+    {
+      "UUID": "com.plutus.film.smaller",
+      "Name": "Smaller text",
+      "Tooltip": "Teleprompter text smaller.",
+      "Icon": "img/smaller",
+      "States": [
+        {
+          "Image": "img/smaller",
+          "TitleAlignment": "bottom",
+          "FontSize": 10
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true
+    },
+    {
+      "UUID": "com.plutus.film.bigger",
+      "Name": "Bigger text",
+      "Tooltip": "Teleprompter text bigger.",
+      "Icon": "img/bigger",
+      "States": [
+        {
+          "Image": "img/bigger",
+          "TitleAlignment": "bottom",
+          "FontSize": 10
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true
+    }
+  ]
+}

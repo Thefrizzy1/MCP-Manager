@@ -127,6 +127,8 @@ if live == nil, what == "open", let w = windows.first(where: { (get($0, kAXTitle
         guard AXUIElementCopyElementAtPosition(app, Float(f.minX + 60), Float(f.maxY - up), &hit) == .success, let hit,
               (get(hit, kAXRoleAttribute) as? String) == kAXButtonRole,
               (get(hit, kAXTitleAttribute) as? String)?.contains("Live View") == true else { continue }
+        // Greyed out: the camera itself is busy (recording, showing its menu or a picture, or asleep).
+        if (get(hit, kAXEnabledAttribute) as? Bool) == false { done(["state": "busy", "model": model]) }
         AXUIElementPerformAction(hit, kAXPressAction as CFString)
         done(["state": "opened", "model": model])
     }

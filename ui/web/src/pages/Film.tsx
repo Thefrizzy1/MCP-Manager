@@ -164,6 +164,28 @@ function Mirror({ script, screen, onSeek }: { script: Script; screen: Screen; on
   )
 }
 
+/** An exported take: one small ticked line with where it went. A click shows what can still be done with it. */
+function TakeDone({ t, press }: { t: Take; press: (cmd: string, value?: string) => void }) {
+  const [open, setOpen] = useState(false)
+  const parts = (t.done[0]?.file ?? '').split('/')
+  return (
+    <div className="flex basis-full items-center gap-2 text-[12px]">
+      <button className="flex min-w-0 items-center gap-2 text-left hover:text-ink" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <Check size={13} className="shrink-0 text-ok" />
+        <span className="text-ink">{t.id.slice(11, 16).replace('-', ':')}</span>
+        <span className="truncate">{parts.slice(-3, -2)[0] || t.video}</span>
+        <span className="truncate text-ink-3">{parts.slice(-1)[0]}</span>
+      </button>
+      {open && (
+        <>
+          <button className="text-accent hover:underline" onClick={() => press('again', t.id)}>Export again</button>
+          <button className="text-danger hover:underline" onClick={() => window.confirm('Delete this take and its exported video from the folder? It cannot be brought back.') && press('forget', t.id)}>Delete take</button>
+        </>
+      )}
+    </div>
+  )
+}
+
 /** Camera, microphone and the record button of the film station (the Plutus node on the Mac). */
 function StationBar({ st, job, press }: { st: Station; job: string; press: (cmd: string, value?: string) => void }) {
   const cam = st.camera
@@ -214,22 +236,26 @@ function StationBar({ st, job, press }: { st: Station; job: string; press: (cmd:
       {!st.recording && st.blocked && <div className="basis-full text-[12px] text-warn">Record is off: {st.blocked}</div>}
       {(st.notes?.length ?? 0) > 0 && <div className="basis-full text-[12px] text-warn">{st.notes!.join(' ')}</div>}
       {!st.share && <div className="basis-full text-[12px] text-warn">The video share is not connected on the Mac, so takes cannot be delivered yet.</div>}
-      {(st.takes ?? []).filter((t) => t.state !== 'done' || t.video === job).slice(0, 4).map((t) => (
-        <div key={t.id} className="flex basis-full items-center gap-2 text-[12px]">
-          <span className={cn('h-1.5 w-1.5 rounded-full', t.state === 'done' ? 'bg-ok' : t.state === 'waiting' ? 'bg-warn' : 'bg-accent stage-live')} />
-          <span className="text-ink">{t.id.slice(11).replace(/-/g, ':')}</span>
-          <span className="text-ink-3">{t.seconds ? clock(t.seconds) : ''}</span>
-          <span>{TAKE[t.state] ?? t.state}{t.progress ? ` ${t.progress}%` : ''}{t.state === 'done' && t.done.some((d) => d.words) ? ' · transcript written' : ''}</span>
-          {t.note && <span className="min-w-0 truncate text-warn">{t.note}</span>}
-          {t.state === 'waiting' && (
-            <>
-              <button className="text-accent hover:underline" onClick={() => press('retry', t.id)}>Export this take</button>
-              <button className="text-accent hover:underline" title="This take has no camera clip: export just the microphone recording" onClick={() => press('sound_only', t.id)}>Voiceover only</button>
-              <button className="text-danger hover:underline" onClick={() => window.confirm('Delete this take from the Mac? It cannot be brought back.') && press('forget', t.id)}>Delete</button>
-            </>
-          )}
-        </div>
-      ))}
+      {(st.takes ?? []).slice(0, 6).map((t) =>
+        t.state === 'done' ? (
+          <TakeDone key={t.id} t={t} press={press} />
+        ) : (
+          <div key={t.id} className="flex basis-full items-center gap-2 text-[12px]">
+            <span className={cn('h-1.5 w-1.5 rounded-full', t.state === 'waiting' ? 'bg-warn' : 'bg-accent stage-live')} />
+            <span className="text-ink">{t.id.slice(11).replace(/-/g, ':')}</span>
+            <span className="text-ink-3">{t.seconds ? clock(t.seconds) : ''}</span>
+            <span>{TAKE[t.state] ?? t.state}{t.progress ? ` ${t.progress}%` : ''}</span>
+            {t.note && <span className="min-w-0 truncate text-warn">{t.note}</span>}
+            {t.state === 'waiting' && (
+              <>
+                <button className="text-accent hover:underline" onClick={() => press('retry', t.id)}>Export this take</button>
+                <button className="text-accent hover:underline" title="This take has no camera clip: export just the microphone recording" onClick={() => press('sound_only', t.id)}>Voiceover only</button>
+                <button className="text-danger hover:underline" onClick={() => window.confirm('Delete this take from the Mac? It cannot be brought back.') && press('forget', t.id)}>Delete</button>
+              </>
+            )}
+          </div>
+        ),
+      )}
     </div>
   )
 }

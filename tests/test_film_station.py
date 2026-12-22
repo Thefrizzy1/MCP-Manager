@@ -79,7 +79,8 @@ def station(tmp_path, monkeypatch):
     (tmp_path / "takes").mkdir()
     (tmp_path / "vol").mkdir()
     s = fs.Settings(tmp_path / "set")
-    s.set(videos=str(videos), video="20260101_Test", mic="fake")
+    # These tests film with a card reader and start the camera by hand; the one about the camera switches it on.
+    s.set(videos=str(videos), video="20260101_Test", mic="fake", steps={"camera": False})
     monkeypatch.setattr(fs.shutil, "which", lambda n, w=shutil.which: None if n == "caffeinate" else w(n))
     eos = tmp_path / "film_eos"
     eos.write_text(f"#!/bin/sh\necho $1 >> {tmp_path}/eos.log\n[ $1 = press ] && echo '{{\"state\":\"pressed\"}}' || cat {tmp_path}/eos.json\n")
@@ -121,8 +122,8 @@ def test_record_then_card_gives_one_video_on_the_share(made, tmp_path, monkeypat
     got = st.load(take["id"])
     assert got["state"] == "done" and [d["clip"] for d in got["done"]] == ["G1.MP4"]
     files = [p.name for p in (videos / "20260101_Test" / "recordings").iterdir()]
-    assert sorted(files) == [f"{take['id']} G1.mov", f"{take['id']} mic.wav"]      # the voice by itself goes along
-    assert [p.name for p in st.folder(take["id"]).iterdir()] == ["take.json"]       # no working copies stay on the Mac
+    assert files == [f"{take['id']} G1.mov"]                    # one file: the microphone is its first sound track
+    assert sorted(p.name for p in st.folder(take["id"]).iterdir()) == ["mic.wav", "take.json"]    # the clip copy is gone
     assert len(list(dcim.iterdir())) == 3                       # the card is untouched
 
 
@@ -191,11 +192,11 @@ def test_a_voice_over_goes_to_the_share_without_a_clip(made, tmp_path, monkeypat
 
 def test_the_camera_is_started_and_stopped_once(tmp_path, monkeypatch):
     st, _ = station(tmp_path, monkeypatch)
+    st.settings.set(steps={"camera": True})
     monkeypatch.setattr(st, "work", lambda: None)
-    st.start()
-    assert "No card." in st.notes[0]                            # cannot record: say so, never press
-    st.stop()
-    assert "press" not in (tmp_path / "eos.log").read_text()
+    with pytest.raises(RuntimeError, match="No card.*Nothing was recorded"):
+        st.start()                                              # the camera cannot record: no take with sound only
+    assert st.current is None and st.list() == [] and "press" not in (tmp_path / "eos.log").read_text()
     time.sleep(1.1)
     (tmp_path / "eos.json").write_text('{"state": "ready", "model": "EOS"}')
     assert st.start()["usb"]
@@ -247,16 +248,20 @@ def test_record_is_refused_until_the_microphone_and_the_camera_are_there(tmp_pat
         st.start()
     monkeypatch.setattr(fs, "microphones", lambda: ["fake"])
     st._mics = (0.0, [])
+    st.settings.set(steps={"camera": True})
     st.camera.state = "closed"                                  # EOS Utility does not see a camera
     assert "camera is not connected" in st.blocked()
     st.settings.set(steps={"camera": False})                    # filming without the camera step: the mic is enough
     assert st.blocked() == ""
+    st.settings.set(steps={"camera": True})
+    st.camera.cable, st.camera.busy = True, True
+    assert "being read off the camera" in st.blocked()          # no take while the last one's clip is fetched
 
 
 def test_a_step_switched_off_is_left_out(made, tmp_path, monkeypatch):
     st, videos = station(tmp_path, monkeypatch)
     st.remote("step", "fetch=off")
-    assert st.status()["steps"] == {"camera": True, "fetch": False, "sync": True, "words": True}
+    assert st.status()["steps"] == {"camera": False, "fetch": False, "sync": True, "words": True}
     monkeypatch.setattr(st, "work", lambda: None)
     take = st.start()
     st.stop()
@@ -290,3 +295,23 @@ def test_a_bad_take_can_be_thrown_away(made, tmp_path, monkeypatch):
     st.stop()
     st.remote("forget", take["id"])
     assert not st.folder(take["id"]).exists() and st.list() == []
+
+
+def test_a_finished_take_can_be_deleted_with_its_video_and_is_gone_after_a_day(made, tmp_path, monkeypatch):
+    st, videos = station(tmp_path, monkeypatch)
+    monkeypatch.setattr(st, "work", lambda: None)
+    one, two = st.start(), None
+    st.stop()
+    st.sound_only(one["id"])
+    out = videos / "20260101_Test" / "recordings" / f"{one['id']} voice.wav"
+    assert out.is_file() and st.load(one["id"])["state"] == "done"
+    time.sleep(1.1)
+    two = st.start()
+    st.stop()
+    st.sound_only(two["id"])
+    st.forget(one["id"])                                        # deleting a finished take takes its export with it
+    assert not out.exists() and [t["id"] for t in st.list()] == [two["id"]]
+    kept = videos / "20260101_Test" / "recordings" / f"{two['id']} voice.wav"
+    st.save({**st.load(two["id"]), "done_at": time.time() - 25 * 3600})
+    st.expire()                                                 # a day later it is off the list; the video stays
+    assert st.list() == [] and kept.is_file()

@@ -12,6 +12,26 @@ mkdir -p "$live"
 cp "$here/film_station.py" "$here/film_sync.py" "$here/film_station.html" "$here/plutus_node.py" "$here/resolve_ui.py" "$live/"
 # Helpers the scripts start by themselves live next to them, so a new one needs no new build of the app either.
 swiftc -O "$here/film_fetch.swift" -o "$live/film_fetch" 2>/dev/null
+swiftc -O "$here/film_eos.swift" -o "$live/film_eos" 2>/dev/null
+if [ "$1" = "--streamdeck" ]; then
+  # The Stream Deck keys: copy the plugin in, give it this station's key, and start Stream Deck again so it loads.
+  plugins="$HOME/Library/Application Support/com.elgato.StreamDeck/Plugins"
+  [ -d "$plugins" ] || { echo "Stream Deck is not installed for this user."; exit 1; }
+  rm -rf "$plugins/com.plutus.film.sdPlugin"
+  cp -R "$here/streamdeck/com.plutus.film.sdPlugin" "$plugins/"
+  /usr/bin/python3 - "$plugins/com.plutus.film.sdPlugin/key.js" <<'KEY'
+import json, sys
+from pathlib import Path
+key = json.loads((Path.home() / "Library/Application Support/PlutusFilm/settings.json").read_text())["key"]
+Path(sys.argv[1]).write_text("window.PLUTUS_KEY = " + json.dumps(key) + ";\n")
+KEY
+  chmod 600 "$plugins/com.plutus.film.sdPlugin/key.js"
+  osascript -e 'quit app "Elgato Stream Deck"' >/dev/null 2>&1 || true
+  sleep 3
+  open -g -a "Elgato Stream Deck"
+  echo "Stream Deck: the Plutus Film keys are installed. They are in the action list on the right, under Plutus Film."
+  exit 0
+fi
 if [ "$1" = "--scripts" ]; then
   osascript -e 'quit app id "com.plutus.film"' >/dev/null 2>&1 || true
   sleep 2
