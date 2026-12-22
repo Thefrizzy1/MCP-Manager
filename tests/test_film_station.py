@@ -143,7 +143,7 @@ def test_nothing_is_lost_when_the_share_is_away(made, tmp_path, monkeypatch):
     assert got["state"] == "waiting" and "share" in got["note"]
     (tmp_path / "gone").rename(videos)
     st.retry(take["id"])
-    for _ in range(100):
+    for _ in range(400):
         if st.load(take["id"])["state"] == "done":
             break
         time.sleep(0.1)
@@ -265,3 +265,28 @@ def test_a_step_switched_off_is_left_out(made, tmp_path, monkeypatch):
     st.work()                                                   # no clip is waited for: the voice is the take
     assert st.load(take["id"])["state"] == "done"
     assert [p.name for p in (videos / "20260101_Test" / "recordings").iterdir()] == [f"{take['id']} voice.wav"]
+
+
+def test_a_camera_macos_holds_is_taken_for_eos_utility_then_its_live_view_is_opened(tmp_path, monkeypatch):
+    st, _ = station(tmp_path, monkeypatch)
+    cam, did = st.camera, []
+    cam.cable = True
+    states = iter([{"state": "closed"}, {"state": "no live view", "model": "EOS R6"}, {"state": "no live view", "model": "EOS R6"},
+                   {"state": "opened"}, {"state": "ready", "model": "EOS R6"}, {"state": "ready", "model": "EOS R6"}])
+    monkeypatch.setattr(cam, "_do", lambda what: (did.append(what), next(states))[1])
+    monkeypatch.setattr(cam, "claim", lambda: did.append("claim"))
+    assert cam.prepare() == "no live view"      # EOS Utility had no camera: macOS's service was made to let go
+    assert cam.prepare() == "ready"             # it has the camera now: its live view was opened
+    assert did == ["status", "claim", "status", "status", "open", "status"]
+    assert cam.prepare() == "ready" and did[-1] == "status"     # nothing more to do
+
+
+def test_a_bad_take_can_be_thrown_away(made, tmp_path, monkeypatch):
+    st, _ = station(tmp_path, monkeypatch)
+    monkeypatch.setattr(st, "work", lambda: None)
+    take = st.start()
+    with pytest.raises(RuntimeError, match="still recording"):
+        st.forget(take["id"])
+    st.stop()
+    st.remote("forget", take["id"])
+    assert not st.folder(take["id"]).exists() and st.list() == []

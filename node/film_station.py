@@ -151,6 +151,7 @@ class Camera:
         self.news = threading.Condition()
         self.cable, self.feed = False, ""   # on USB; the video device Canon's webcam service offers
         self._seen = 0.0
+        self.busy = False                   # clips are being taken off the camera: EOS Utility must stay away
 
     def _tool(self, name: str) -> str:
         return os.environ.get(name.upper()) or str(Path(__file__).resolve().parent / name)
@@ -174,6 +175,67 @@ class Camera:
             return json.loads(subprocess.run([own, what], capture_output=True, text=True, timeout=15).stdout)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             return {"state": "closed"}
+
+    def claim(self) -> None:
+        """Take the camera for EOS Utility. macOS's own camera service (ptpcamerad, which Image Capture, Photos and
+        Lightroom's import use) grabs a camera the moment it is plugged in and does not give it up when asked, so EOS
+        Utility 3 opens, finds no camera and closes again. Ended, it lets go; macOS starts it again by itself."""
+        subprocess.run(["pkill", "-9", "ptpcamerad"], capture_output=True)
+        subprocess.run(["open", "-g", "-b", "com.canon.EOS-Utility-3"], capture_output=True)
+
+    def prepare(self) -> str:
+        """One step towards a camera that Record can start: EOS Utility holding it, its live view open."""
+        if self.busy:
+            return self.state
+        self._seen = 0.0
+        state = self.look()
+        if state == "ready" or not self.cable:
+            return state
+        if state == "closed" or not self.model:     # EOS Utility is not there, or has no camera
+            self.claim()
+        elif state == "no live view":
+            self._do("open")
+        return self.look()
+
+    def release(self) -> None:
+        """EOS Utility lets go of the camera, so macOS can read the clips off it. It asks before quitting when
+        asked nicely, so it is ended; nothing is lost, it holds no unsaved work."""
+        for _ in range(12):
+            if subprocess.run(["pgrep", "-f", "EOS Utility 3.app/Contents/MacOS"], capture_output=True).returncode != 0:
+                break
+            subprocess.run(["pkill", "-f", "EOS Utility 3.app/Contents/MacOS"], capture_output=True)
+            time.sleep(0.7)
+        self.state, self.model = "closed", ""
+
+    def clips(self) -> list[dict]:
+        """The movies on the camera, oldest first: name, size, made. EOS Utility must have let go."""
+        r = subprocess.run([self._tool("film_fetch"), "list"], capture_output=True, text=True, timeout=90)
+        rows = []
+        for line in r.stdout.splitlines():
+            if line.startswith("error "):
+                raise RuntimeError(line[6:])
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+        return sorted(rows, key=lambda x: x["name"])
+
+    def pull(self, names: list[str], to: Path, progress=None) -> list[str]:
+        """Copy these movies from the camera into a folder. Returns the names that arrived."""
+        p = subprocess.Popen([self._tool("film_fetch"), "get", str(to), *names], stdout=subprocess.PIPE, text=True)
+        got = []
+        for line in p.stdout:
+            word, _, rest = line.strip().partition(" ")
+            if word == "got":
+                got.append(rest)
+            elif word == "progress" and progress:
+                name, _, pct = rest.rpartition(" ")
+                progress(name, int(pct or 0))
+            elif word == "error":
+                p.wait()
+                raise RuntimeError(rest)
+        p.wait()
+        return got
 
     def look(self) -> str:
         self.plugged()
@@ -233,9 +295,9 @@ class Camera:
         if self.picture == "not allowed":
             self._do("ask view")
             return
-        if self.state == "no live view" and self._do("open")["state"] == "opened":
+        if self.state == "no live view" and self.model and self._do("open")["state"] == "opened":
             return
-        subprocess.run(["open", "-b", "com.canon.EOS-Utility-3"], capture_output=True)
+        self.claim()
 
 
 def canon_folder() -> Path | None:
@@ -358,6 +420,7 @@ class Station:
         self._card: tuple[float, list[Path]] = (0.0, [])
         self.plutus = "off"                 # the link to the Film page: off, on, away
         self._mics: tuple[float, list[str]] = (0.0, [])
+        self._pulled: set[str] = set()      # takes whose clip was already looked for on the camera
         for t in self.list():               # a take cut off by a restart is still worth finishing
             if t["state"] == "recording":
                 self.save({**t, "state": "waiting", "note": "The station stopped during this take."})
@@ -384,9 +447,23 @@ class Station:
             self.camera.plugged()
             if not (self.camera.cable or self.camera.feed or self.camera.state not in ("closed",)):
                 return "The camera is not connected. Switch it on and plug it in."
+            if self.lightroom() and self.camera.state != "ready":
+                return "Lightroom is open and takes the camera. Close Lightroom, then Record works."
         if self.settings.get("video") not in self.videos():
             return "Choose the video's folder (is the share connected?)."
         return ""
+
+    def lightroom(self) -> bool:
+        return subprocess.run(["pgrep", "-qf", "Adobe Lightroom Classic.app/Contents/MacOS"], capture_output=True).returncode == 0
+
+    def forget(self, tid: str) -> None:
+        """Throw a take away: a bad one that should not be exported. Only what is on this Mac; nothing on the NAS."""
+        take = self.load(tid)
+        if self.current and self.current["id"] == tid:
+            raise RuntimeError("this take is still recording")
+        if take["state"] not in ("waiting", "done"):
+            raise RuntimeError("this take is being exported; wait until it is through")
+        shutil.rmtree(self.folder(tid))
 
     def tidy(self, take: dict) -> None:
         """Everything of this take is on the NAS: the working copies here are not kept."""
@@ -398,18 +475,13 @@ class Station:
                 except OSError:
                     pass
 
-    def camera_ready(self, wait: float = 14.0) -> bool:
+    def camera_ready(self, wait: float = 25.0) -> bool:
         """EOS Utility with its live view is what starts the camera. Open it if it is not there, and give it a moment."""
-        if self.camera.look() == "ready":
-            return True
-        if self.camera.state in ("closed", "no live view"):
-            self.camera.show()
         end = time.time() + wait
-        while time.time() < end:
-            time.sleep(1.0)
-            self.camera._seen = 0.0
-            if self.camera.look() in ("ready", "blocked", "not allowed"):
+        while True:
+            if self.camera.prepare() in ("ready", "blocked", "not allowed") or time.time() >= end:
                 break
+            time.sleep(1.5)
         return self.camera.state == "ready"
 
     # storage
@@ -552,6 +624,36 @@ class Station:
                 self.notes.append(f"The teleprompter did not answer ({e}).")
 
     # importing
+    def from_camera(self, take: dict, used: set[str]) -> list[tuple[str, Path]]:
+        """Take the clips that could be this take's off the camera, over the cable, into the take's folder.
+        Which ones: those that were not on the camera the last time it was read; the very first time, its
+        newest three. The sound then decides which of them is the take."""
+        cam, folder = self.camera, self.folder(take["id"])
+        cam.plugged()
+        if not cam.cable:
+            return []
+        cam.busy = True
+        try:
+            take.update(state="importing", progress=0, note="")
+            self.save(take)
+            cam.release()
+            rows = cam.clips()
+            known = set(self.settings.get("clips_seen", []))
+            new = [r["name"] for r in rows if r["name"] not in used and (r["name"] not in known if known else True)]
+            if not new or not known:
+                new = [r["name"] for r in rows if r["name"] not in used][-3:]
+            new = new[-4:]
+
+            def show(_name: str, pct: int) -> None:
+                if pct != take["progress"]:
+                    take["progress"] = pct
+                    self.save(take)
+            got = cam.pull(new, folder, show) if new else []
+            self.settings.set(clips_seen=[r["name"] for r in rows][-600:])
+            return [(n, folder / n) for n in got]
+        finally:
+            cam.busy = False
+
     def card_clips(self) -> list[Path]:
         when, found = self._card
         if time.time() - when > 3:
@@ -591,6 +693,19 @@ class Station:
         mic_len = film_sync.probe(mic)["duration"]
         used = {d["clip"] for t in self.list() for d in t["done"]}
         fresh = [(p.name, p) for p in self.card_clips() if p.name not in take["before"] and p.name not in used]
+        if not fresh and take["id"] not in self._pulled:
+            # No card in a reader, nothing downloaded by hand: read the camera itself. Once per take by itself
+            # (it takes the camera away from EOS Utility for a moment); "Export this take" tries again.
+            self._pulled.add(take["id"])
+            try:
+                fresh = self.from_camera(take, used)
+                if not fresh and self.camera.cable:
+                    take.update(state="waiting", progress=0, note="There is no new clip on the camera for this take.")
+                    self.save(take)
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+                take.update(state="waiting", progress=0, note=f"The clip could not be taken off the camera ({e}).")
+                self.save(take)
+                return
         # Looking again at the same clips gives the same answer.
         seen = json.dumps(sorted({n for n, _ in fresh}))
         if not fresh or self._tried.get(take["id"]) == seen:
@@ -784,7 +899,12 @@ class Station:
             try:
                 self.prompter.check()
                 if not self.current:
-                    self.camera.look()
+                    # With the camera on the cable, get it ready before Record is pressed, so Record starts it at once.
+                    # Not while Lightroom is open: it wants the camera for its own import, and takes turns badly.
+                    if self.does("camera") and not self.lightroom():
+                        self.camera.prepare()
+                    else:
+                        self.camera.look()
                 mic = self.mic
                 if self.current and mic and not mic.alive() and not any("microphone" in n for n in self.notes):
                     self.notes.append("The microphone stopped recording!")
@@ -797,6 +917,7 @@ class Station:
     def retry(self, tid: str) -> None:
         take = self.load(tid)
         self._tried.pop(tid, None)
+        self._pulled.discard(tid)
         if take["state"] == "waiting":
             threading.Thread(target=self.work, daemon=True).start()
 
@@ -822,6 +943,8 @@ class Station:
                 self.sound_only(value)
             elif cmd == "camera":
                 self.camera.show()
+            elif cmd == "forget":
+                self.forget(value)
             elif cmd == "step":                 # "sync=off"
                 name, _, to = value.partition("=")
                 if name in STEPS:
@@ -982,6 +1105,8 @@ def handler(st: Station, port: int):
                     st.remote("step", f"{body.get('name')}={'on' if body.get('on') else 'off'}")
                 elif what == "sound-only":
                     st.sound_only(str(body.get("id")))
+                elif what == "forget":
+                    st.forget(str(body.get("id")))
                 elif what == "script":
                     st.send_script(str(body.get("source")))
                 elif what == "upload":

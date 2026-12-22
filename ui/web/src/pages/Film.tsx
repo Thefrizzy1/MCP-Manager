@@ -224,7 +224,8 @@ function StationBar({ st, job, press }: { st: Station; job: string; press: (cmd:
           {t.state === 'waiting' && (
             <>
               <button className="text-accent hover:underline" onClick={() => press('retry', t.id)}>Export this take</button>
-              <button className="text-accent hover:underline" onClick={() => press('sound_only', t.id)}>Voice only</button>
+              <button className="text-accent hover:underline" title="This take has no camera clip: export just the microphone recording" onClick={() => press('sound_only', t.id)}>Voiceover only</button>
+              <button className="text-danger hover:underline" onClick={() => window.confirm('Delete this take from the Mac? It cannot be brought back.') && press('forget', t.id)}>Delete</button>
             </>
           )}
         </div>

@@ -13,7 +13,11 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
     func applicationDidFinishLaunching(_: Notification) {
         let res = Bundle.main.resourceURL!, bin = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS")
         station.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        station.arguments = [res.appendingPathComponent("film_station.py").path, "--app", "--node"]
+        // The scripts are run from Application Support when they are there, so they can be brought up to date
+        // without building the app again (a new build makes macOS forget every permission it was given).
+        let live = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/PlutusNode/app")
+        let scripts = FileManager.default.fileExists(atPath: live.appendingPathComponent("film_station.py").path) ? live : res
+        station.arguments = [scripts.appendingPathComponent("film_station.py").path, "--app", "--node"]
         var env = ProcessInfo.processInfo.environment
         for name in ["film_mic", "film_eos", "film_cam", "film_words"] { env[name.uppercased()] = bin.appendingPathComponent(name).path }
         env["PYTHONDONTWRITEBYTECODE"] = "1"

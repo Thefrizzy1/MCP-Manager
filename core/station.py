@@ -13,7 +13,7 @@ import asyncio
 import time
 from collections import deque
 
-COMMANDS = ("record", "stop", "mic", "folder", "script", "retry", "sound_only", "camera", "step")
+COMMANDS = ("record", "stop", "mic", "folder", "script", "retry", "sound_only", "camera", "step", "forget")
 ON_FOR = 25             # no call for this long: the station is off
 WATCHED_FOR = 8         # the Film page asked this recently: somebody is looking
 

@@ -119,8 +119,8 @@ function take(t){
     row.append(bar,el('div','doing',(DO[t.state]||'Working')+(t.progress?' · '+t.progress+'%':'')+' (step '+(at+1)+' of '+(STEPS.length-1)+')'))
   }
   if(t.state=='waiting'){
-    const two=el('div','grid');two.style.setProperty('--n',2)
-    for(const [name,what] of [['Export this take','retry'],['Voice only','sound-only']]){const x=el('button','',name);x.onclick=()=>act(x,()=>post(what,{id:t.id}));two.append(x)}
+    const two=el('div','grid');two.style.setProperty('--n',3)
+    for(const [name,what] of [['Export this take','retry'],['Voiceover only, no camera','sound-only'],['Delete take','forget']]){const x=el('button','',name);x.onclick=()=>{if(what=='forget'&&!confirm('Delete this take from this Mac? It cannot be brought back.'))return;act(x,()=>post(what,{id:t.id}))};two.append(x)}
     row.append(two)
   }
   return row

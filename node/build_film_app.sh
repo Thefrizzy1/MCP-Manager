@@ -1,9 +1,24 @@
 #!/bin/sh
 # Builds "Plutus.app" (the menu bar node and film station) into the folder given (default ~/Applications).
-# Needs Apple's command line tools and ffmpeg. With --login as second argument it also starts at login and replaces
+# Needs Apple's command line tools and ffmpeg. `build_film_app.sh --scripts` only updates the Python and page
+# files the app runs and restarts it. With --login as second argument it also starts at login and replaces
 # the old background node (com.plutus.node), so only one node runs on this Mac.
 set -e
 here="$(cd "$(dirname "$0")" && pwd)"
+# The scripts the app runs. Kept outside the app too, so "--scripts" brings them up to date without a new
+# build: macOS forgets the app's permissions on every build.
+live="$HOME/Library/Application Support/PlutusNode/app"
+mkdir -p "$live"
+cp "$here/film_station.py" "$here/film_sync.py" "$here/film_station.html" "$here/plutus_node.py" "$here/resolve_ui.py" "$live/"
+# Helpers the scripts start by themselves live next to them, so a new one needs no new build of the app either.
+swiftc -O "$here/film_fetch.swift" -o "$live/film_fetch" 2>/dev/null
+if [ "$1" = "--scripts" ]; then
+  osascript -e 'quit app id "com.plutus.film"' >/dev/null 2>&1 || true
+  sleep 2
+  open -g "$HOME/Applications/Plutus.app"
+  echo "Scripts updated; Plutus restarted. Permissions are untouched."
+  exit 0
+fi
 app="${1:-$HOME/Applications}/Plutus.app"
 old="${1:-$HOME/Applications}/Film Station.app"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
