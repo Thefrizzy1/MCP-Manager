@@ -22,7 +22,7 @@ interface Thread {
 
 export interface FigureProps {
   /** Which page's figure this is: decides who answers. */
-  desk: 'videos' | 'models' | 'film'
+  desk: 'videos' | 'models' | 'film' | 'thumbs'
   /** The robot drawn. */
   who: string
   name: string
@@ -38,6 +38,8 @@ export interface FigureProps {
   open?: boolean
   seed?: string
   onOpenChange?: (open: boolean) => void
+  /** Stand this far left of the corner, for a second figure on the same page. */
+  shift?: number
 }
 
 function Face({ who, size = 34 }: { who: string; size?: number }) {
@@ -48,7 +50,7 @@ function Face({ who, size = 34 }: { who: string; size?: number }) {
   )
 }
 
-export function Figure({ desk, who, name, job, about, hello, options, open: wanted, seed, onOpenChange }: FigureProps) {
+export function Figure({ desk, who, name, job, about, hello, options, open: wanted, seed, onOpenChange, shift = 0 }: FigureProps) {
   const [mine, setMine] = useState(false)
   const open = wanted ?? mine
   const setOpen = (o: boolean) => {
@@ -95,7 +97,7 @@ export function Figure({ desk, who, name, job, about, hello, options, open: want
   }
 
   return (
-    <div className="pointer-events-none fixed bottom-4 right-5 z-[60] flex flex-col items-end gap-2">
+    <div className={cn('pointer-events-none fixed bottom-4 flex flex-col items-end gap-2', open ? 'z-[61]' : 'z-[60]')} style={{ right: 20 + (open ? 0 : shift) }}>
       {open && (
         <div className="pointer-events-auto flex max-h-[min(560px,calc(100vh-140px))] w-[380px] max-w-[calc(100vw-40px)] flex-col rounded-[16px] rounded-br-[4px] border border-border-strong bg-surface shadow-xl">
           <div className="flex items-center gap-2 border-b border-border px-3.5 py-2">
@@ -144,7 +146,7 @@ export function Figure({ desk, who, name, job, about, hello, options, open: want
         </div>
       )}
       <button onClick={() => setOpen(!open)} aria-label={`Talk to ${name}`} aria-expanded={open} title={`Talk to ${name}`} className="pointer-events-auto group flex items-end gap-1">
-        {!open && <span className="mb-7 rounded-[12px] rounded-br-[3px] border border-border-strong bg-surface px-2.5 py-1 text-[12px] text-ink shadow-md group-hover:border-accent">{waiting ? '…' : 'Talk to me'}</span>}
+        {!open && <span className="mb-7 rounded-[12px] rounded-br-[3px] border border-border-strong bg-surface px-2.5 py-1 text-[12px] text-ink shadow-md group-hover:border-accent">{waiting ? '…' : shift ? name : 'Talk to me'}</span>}
         <span className={cn('rounded-[12px] p-1 transition-transform group-hover:-translate-y-0.5', !open && 'px-bob')}>
           <Face who={who} size={58} />
         </span>

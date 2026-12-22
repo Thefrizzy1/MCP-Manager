@@ -1,6 +1,6 @@
 """core/organiser.py — files finished videos into the archive.
 
-A video folder in ``01_Open_Jobs`` moves to ``02_Archive/<year>/<month>`` once
+A video folder in ``01_Open_Jobs`` moves to ``02_Archive/<year>`` once
 the video is live and either its Shorts are marked done or it has been live
 for a while (the grace period, so the folder does not move while the Shorts
 and the last fixes are still being made).
@@ -48,7 +48,8 @@ def due(job: dict, grace_days: int = GRACE_DAYS) -> str:
 
 
 def destination(job_id: str) -> Path:
-    return jobs.youtube_root() / jobs.ARCHIVE_DIR / job_id[:4] / job_id[4:6] / job_id
+    # By year only: <archive>/<year>/<job>. Folders filed by month before this stay where they are and are still found.
+    return jobs.youtube_root() / jobs.ARCHIVE_DIR / job_id[:4] / job_id
 
 
 def archive(job_id: str) -> Path:
@@ -60,7 +61,7 @@ def archive(job_id: str) -> Path:
     if dst.exists():
         raise FileExistsError(f"{dst.relative_to(jobs.youtube_root())} already exists")
     try:
-        for parent in (dst.parent.parent.parent, dst.parent.parent, dst.parent):   # the archive itself, year, month
+        for parent in (dst.parent.parent, dst.parent):          # the archive itself, then the year
             if not parent.is_dir():
                 parent.mkdir()
                 jobs.inherit(parent)

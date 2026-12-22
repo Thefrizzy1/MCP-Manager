@@ -9,6 +9,7 @@ import { Stat } from '@/components/ui/Stat'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { useToast } from '@/components/ui/Toast'
 import { ActionTag, HotBar, StageTrack } from '@/components/trends/bits'
+import { HeatMap } from '@/components/trends/Heat'
 import { CandidateDrawer } from '@/components/trends/CandidateDrawer'
 import { IdeasBoard, IdeaModal } from '@/components/trends/Ideas'
 import { DoneBanner, FinishedDrawer } from '@/components/trends/Finished'
@@ -20,6 +21,7 @@ import { BenchmarksPanel } from '@/components/trends/Benchmarks'
 import { ago, type Candidate, type Overview } from '@/components/trends/types'
 
 const TABS = [
+  ['heat', 'Heat map'],
   ['radar', 'Radar'],
   ['ideas', 'Ideas'],
   ['studio', 'Studio'],
@@ -106,7 +108,9 @@ function RadarTable({ rows, threshold, onOpen }: { rows: Candidate[]; threshold:
 export function Trends() {
   const qc = useQueryClient()
   const toast = useToast()
-  const [tab, setTab] = useState<Tab>('radar')
+  const [tab, setTab] = useState<Tab>('heat')
+  // The old pipeline (ideas, studio, produce and so on) is still there, out of the way.
+  const [tools, setTools] = useState(false)
   const [slug, setSlug] = useState<string | null>(null)
   const [ideaId, setIdeaId] = useState<number | null>(null)
   const [finishedOpen, setFinishedOpen] = useState(false)
@@ -136,15 +140,20 @@ export function Trends() {
   return (
     <>
       <PageHead
-        title="Trends"
-        subtitle="Catch new models before the crowd, turn them into ideas, and prove it would have worked."
+        title="Trend Radar"
+        subtitle={lastRun ? `What is heating up. Last looked ${ago(lastRun.started)}.` : 'What is heating up.'}
         actions={
-          <Button variant="primary" onClick={collect} disabled={collecting}>
-            <RefreshCw size={14} className={cn(collecting && 'animate-spin')} /> {collecting ? 'Collecting…' : 'Collect now'}
-          </Button>
+          <>
+            <Button size="sm" variant="ghost" onClick={() => { setTools(!tools); if (tools) setTab('heat') }}>
+              {tools ? 'Just the picture' : 'Old tools'}
+            </Button>
+            <Button size="sm" onClick={collect} disabled={collecting}>
+              <RefreshCw size={14} className={cn(collecting && 'animate-spin')} /> {collecting ? 'Looking…' : 'Look again'}
+            </Button>
+          </>
         }
       />
-      <div className="flex gap-1 border-b border-border px-6">
+      <div className={cn('flex gap-1 border-b border-border px-6', !tools && 'hidden')}>
         {TABS.map(([k, label]) => (
           <button
             key={k}
@@ -160,6 +169,12 @@ export function Trends() {
         ))}
       </div>
       <PageBody>
+        {tab === 'heat' &&
+          (d && d.candidates.length === 0 ? (
+            <EmptyState icon={Satellite} title="Nothing on the radar yet" hint="Press Look again. It takes a few minutes." />
+          ) : (
+            <HeatMap rows={d?.candidates ?? []} threshold={d?.stats.threshold ?? 70} />
+          ))}
         {tab === 'radar' && (
           <>
             <div className="mb-4 grid grid-cols-2 gap-3 md:grid-cols-4">

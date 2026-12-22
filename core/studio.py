@@ -30,9 +30,10 @@ KIND_AGENT = {
     "edit": "editor",                   # hands-on editing in DaVinci, on the machine it was dropped on
     "desk_models": "workflow_maker",    # the figure on the Models page
     "desk_film": "director",            # the figure on the Film page
+    "desk_thumbs": "thumbnail",         # the thumbnail figure on the Videos page
 }
-MANY = ("chat", "edit", "desk_models", "desk_film")     # kinds where every request is its own task
-DESKS = {"videos": "chat", "models": "desk_models", "film": "desk_film"}     # page -> the kind of task a message there is
+MANY = ("chat", "edit", "desk_models", "desk_film", "desk_thumbs")     # kinds where every request is its own task
+DESKS = {"videos": "chat", "models": "desk_models", "film": "desk_film", "thumbs": "desk_thumbs"}     # page -> the kind of task a message there is
 
 
 def task_thread(kind: str, job: str) -> str:
@@ -393,6 +394,7 @@ _RUN_ACTIVITY = {
     ("manager", "chat"): ("plan", "", "Answering in the chat"),
     ("workflow_maker", "desk_models"): ("plan", "comfyui", "Talking models with you"),
     ("director", "desk_film"): ("review", "", "Talking the shoot through"),
+    ("thumbnail", "desk_thumbs"): ("thumbnail", "", "Talking thumbnails with you"),
     ("manager", "intake"): ("plan", "", "Setting up a new video"),
     ("researcher", "round"): ("research", "web", "Scanning the niche"),
 }

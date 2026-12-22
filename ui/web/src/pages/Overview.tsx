@@ -192,6 +192,33 @@ function MachineDetail({ m, post }: { m: Machine; post: (path: string, body: unk
           ))}
         </ul>
       )}
+      {m.shares && m.shares.length > 0 && (
+        <div>
+          <div className="mb-1 text-[12px] font-semibold uppercase tracking-wide text-ink-3">Shares</div>
+          <ul className="space-y-2">
+            {m.shares.map((s) => {
+              const used = s.total_gb ? Math.round((1 - s.free_gb / s.total_gb) * 100) : 0
+              return (
+                <li key={s.path}>
+                  <div className="flex items-baseline justify-between gap-2 text-ink">
+                    <span className="flex items-center gap-1.5 font-medium">
+                      <span className="h-2 w-2 rounded-full" style={{ background: s.on ? 'var(--ok)' : 'var(--danger)' }} />
+                      {s.name}
+                    </span>
+                    <span className="text-[11.5px] text-ink-3">{s.on ? `${s.free_gb} GB free of ${s.total_gb}` : 'not connected'}</span>
+                  </div>
+                  {s.on && (
+                    <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-surface-hover">
+                      <div className="h-full rounded-full" style={{ width: `${used}%`, background: used > 90 ? 'var(--danger)' : used > 75 ? 'var(--warn)' : 'var(--ok)' }} />
+                    </div>
+                  )}
+                  {s.detail && s.on && <div className="mt-0.5 text-[11.5px] text-ink-3">{s.detail}</div>}
+                </li>
+              )
+            })}
+          </ul>
+        </div>
+      )}
       {m.ready && m.ready.length > 0 && (
         <div>
           <div className="mb-1 text-[12px] font-semibold uppercase tracking-wide text-ink-3">Ready for</div>

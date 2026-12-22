@@ -1292,6 +1292,27 @@ def library_path(rel: str = "") -> Path:
     return target
 
 
+def library_note(name: str, text: str) -> dict:
+    """Add a dated entry to one of the agents' own notebooks in the library (``Agents/<name>.md``).
+    Only there, only appended: the library's other files are the owner's and stay read-only."""
+    clean = re.sub(r"[^\w .()-]+", "", name).strip()[:60]
+    if not clean:
+        raise ValueError("a notebook name is required")
+    path = library_path(f"Agents/{clean}.md")
+    try:
+        if not path.parent.is_dir():
+            path.parent.mkdir(parents=True)
+            inherit(path.parent)
+        new = not path.is_file()
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(f"\n## {time.strftime('%Y-%m-%d')}\n{text.strip()}\n")
+        if new:
+            inherit(path)
+    except OSError as e:
+        raise PermissionError(f"could not write the notebook: {e.strerror or e}") from e
+    return {"written": f"Agents/{clean}.md", "bytes": path.stat().st_size}
+
+
 def library_list(rel: str = "") -> list[dict]:
     target = library_path(rel)
     if not target.is_dir():

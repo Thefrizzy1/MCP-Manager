@@ -186,6 +186,24 @@ def register_studio_tools(mcp: FastMCP, *, allow: "set[str] | None" = None):
         except (ValueError, FileNotFoundError) as e:
             return f"Error: {e}"
 
+    class NoteInput(BaseModel):
+        model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+        notebook: str = Field(..., description="Which notebook, e.g. 'THUMBNAIL AB TESTS' or 'THUMBNAILS' (a file in the library's Agents folder)", max_length=60)
+        text: str = Field(..., description="The entry: what was tested or decided, the numbers, what it means for next time", min_length=5, max_length=4000)
+
+    @mcp.tool(name="library_note", annotations={"readOnlyHint": False, "destructiveHint": False})
+    async def library_note(params: NoteInput) -> str:
+        """Add a dated entry to an agent notebook in the library, so it is known next time.
+
+        For what the owner tells you to remember about your craft: a thumbnail A/B result, what
+        they like and do not like, a rule. Appended only; read it back with library_read.
+        """
+        try:
+            r = jobs.library_note(params.notebook, params.text)
+        except (ValueError, PermissionError) as e:
+            return f"Error: {e}"
+        return f"✓ noted in {r['written']}"
+
     def _picture(path: Path):
         """An image small enough to look at: scaled down when Pillow is there, else as it is if not huge."""
         fmt = {".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png", ".webp": "webp"}.get(path.suffix.lower())

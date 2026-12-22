@@ -157,7 +157,7 @@ def register_job_tools(mcp: FastMCP, *, allow: "set[str] | None" = None):
 
     @mcp.tool(name="jobs_archive_finished", annotations={"readOnlyHint": False, "destructiveHint": False})
     async def jobs_archive_finished(params: OrganiseInput) -> str:
-        """Move videos that are live into the archive (02_Archive/<year>/<month>).
+        """Move videos that are live into the archive (02_Archive/<year>).
 
         A video is due once it is published and its Shorts are done, or it has
         been live for two weeks. Runs by itself every half hour; call it to see

@@ -810,6 +810,18 @@ export function Jobs() {
         )}
       </PageBody>
       {open && <JobDrawer id={open} onClose={() => setOpen(null)} />}
+      {!talking && (
+        <Figure
+          desk="thumbs"
+          who="thumbnail"
+          name="Thumbnails"
+          shift={150}
+          job={open ?? undefined}
+          about={open ? (data?.jobs.find((x) => x.id === open)?.title ?? open) : 'Thumbnails in general'}
+          hello="Tell me what you want from a thumbnail, what won an A/B test, or what you are tired of. I write it down and start from it every time."
+          options={open ? ['Make a thumbnail for this video', 'This A/B test result: …', 'What do you know about what I like?'] : ['This A/B test result: …', 'Remember this about my thumbnails: …', 'What do you know about what I like?']}
+        />
+      )}
       <Figure
         desk="videos"
         who="manager"

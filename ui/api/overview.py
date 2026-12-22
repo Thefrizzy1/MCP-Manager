@@ -96,6 +96,34 @@ def _with_activity(workers: list[dict], states: dict[str, dict]) -> list[dict]:
     return workers
 
 
+def _shares(yt) -> list[dict]:
+    """What the machine hosting Plutus holds: the video share with its folders counted, and every
+    other folder Plutus was given, each with how full its disk is."""
+    import shutil
+
+    from config import cfg
+    out: list[dict] = []
+
+    def add(name: str, path, detail: str = "") -> None:
+        try:
+            du = shutil.disk_usage(path)
+            out.append({"name": name, "path": str(path), "free_gb": round(du.free / 1e9), "total_gb": round(du.total / 1e9),
+                        "detail": detail, "on": True})
+        except OSError:
+            out.append({"name": name, "path": str(path), "free_gb": 0, "total_gb": 0, "detail": "not connected", "on": False})
+
+    if yt.is_dir():
+        dirs = jobs.job_dirs(yt)
+        n_open = sum(1 for _p, where in dirs.values() if where != "archive")
+        add("YouTube videos", yt, f"{n_open} open, {len(dirs) - n_open} archived")
+    else:
+        add("YouTube videos", yt)
+    for path in list(cfg.filesystem_allowed_paths or [])[:8]:
+        if str(path).rstrip("/") != str(yt).rstrip("/"):
+            add(str(path).rstrip("/").rsplit("/", 1)[-1] or str(path), path)
+    return out
+
+
 def _overview() -> dict:
     """The whole answer. Blocking (mount, files, SQLite), so it runs in a worker thread."""
     lab = lab_board.entries(ROOT)
@@ -106,6 +134,8 @@ def _overview() -> dict:
     doing = _machine_activities([m["id"] for m in machines], node_jobs.jobs(ROOT, status="running"))
     for m in machines:
         m["activity"] = doing.get(m["id"])
+        if m.get("here"):
+            m["shares"] = _shares(yt)
     workers = _with_activity(fleet.workers(ROOT, _live_workers(lab), states), states)
     edit = studio.edit_open(ROOT)
     for w in workers if edit else ():

@@ -37,12 +37,14 @@ TOOLS = {
     "writer": COMMON + "youtube_transcript youtube_video web_read".split(),
     "editor": COMMON + "studio_delegate studio_view_image jobs_video_frames".split(),
     "motion": COMMON + ["studio_view_image"],
-    "thumbnail": COMMON + "studio_view_image thumbnail_render jobs_video_frames youtube_search youtube_video trend_radar_title_research".split(),
+    "thumbnail": COMMON + ("studio_view_image thumbnail_render jobs_video_frames youtube_search youtube_video "
+                           "trend_radar_title_research library_note studio_delegate").split(),
     "shorts": COMMON + "studio_view_image youtube_transcript youtube_video youtube_comments".split(),
     "publisher": COMMON + "youtube_video youtube_keywords youtube_search trend_radar_title_research".split(),
     # The figures you talk to on a page. They answer, look things up and queue work; they do not produce.
     "workflow_maker": COMMON + WEB + ("lab_list lab_queue node_queue_job machine_report huggingface_model_info "
-                                      "huggingface_search_models trend_radar_list trend_radar_candidate studio_delegate").split(),
+                                      "huggingface_search_models trend_radar_list trend_radar_candidate studio_delegate "
+                                      "github_repo_info github_read_file github_search_code library_note").split(),
     "director": COMMON + "studio_view_image jobs_video_frames studio_delegate".split(),
 }
 TIMEOUT_MIN = {"manager": 12, "researcher": 35, "writer": 30, "editor": 25, "motion": 20,
@@ -64,6 +66,8 @@ ASK = {
     "edit": "Carry on with the cut in DaVinci Resolve as your brief describes.",
     "desk_models": "The owner is talking to you on the Models page. Answer the last message as your brief describes.",
     "desk_film": "The owner is talking to you on the Film page, about to film or filming. Answer the last message as your brief describes.",
+    "desk_thumbs": ("The owner is talking to you about thumbnails (the section 'When the owner talks to you' of your brief). "
+                    "Answer the last message; this is a conversation, not a concept round."),
 }
 
 

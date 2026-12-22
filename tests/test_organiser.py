@@ -46,7 +46,7 @@ def test_ask_waits_then_moves_only_what_is_due(sorted_root):
     permissions.decide(sorted_root, req["id"], True)
     rows = organiser.run(sorted_root)
     assert rows[0]["result"] == "moved"
-    assert (sorted_root / "yt" / "02_Archive" / long_ago[:4] / long_ago[4:6] / long_ago / "SCRIPT.md").is_file()
+    assert (sorted_root / "yt" / "02_Archive" / long_ago[:4] / long_ago / "SCRIPT.md").is_file()
     assert (sorted_root / "yt" / "01_Open_Jobs" / yesterday).is_dir()        # still in its grace period
     assert (sorted_root / "yt" / "01_Open_Jobs" / not_live).is_dir()
     assert permissions.requests(sorted_root, "approved") == []
