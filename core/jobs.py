@@ -1137,6 +1137,54 @@ def write_doc(job_id: str, rel: str, text: str) -> dict:
     return {"written": rel, "previous_kept_as": kept, "bytes": len(text.encode("utf-8"))}
 
 
+def append_doc(job_id: str, rel: str, text: str) -> dict:
+    """Add to the end of a document (a log), creating it when it is not there."""
+    path = _doc_path(job_id, rel)
+    try:
+        if not path.parent.is_dir():
+            path.parent.mkdir(parents=True)
+            inherit(path.parent)
+        new = not path.is_file()
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(text if text.endswith("\n") else text + "\n")
+        if new:
+            inherit(path)
+    except OSError as e:
+        raise PermissionError(f"could not write {rel}: {e.strerror or e}") from e
+    return {"written": rel, "bytes": path.stat().st_size}
+
+
+SCRIPT_EXT = (".md", ".markdown", ".txt", ".docx", ".pdf")
+_SCRIPT_FIRST = (re.compile(r"teleprompt|read.?off|film", re.I), re.compile(r"script", re.I))
+_NOT_A_SCRIPT = re.compile(r"^(idea|readme|notes?|todo|edit log|upload pack)\b", re.I)
+
+
+def script_files(job_id: str) -> list[dict]:
+    """Everything in a video's folder that could be read from while filming, likeliest first."""
+    folder = job_folder(job_id)
+    if not folder:
+        raise KeyError(f"no video folder named {job_id!r}")
+    rows = []
+    for p in folder.iterdir():
+        if p.is_file() and p.suffix.lower() in SCRIPT_EXT and _visible(p.name):
+            rank = next((i for i, pat in enumerate(_SCRIPT_FIRST) if pat.search(p.name)), 2 + bool(_NOT_A_SCRIPT.match(p.name)))
+            rows.append((rank, -p.stat().st_mtime, {"name": p.name, "likely": rank < 2}))
+    return [r for _, _, r in sorted(rows, key=lambda x: x[:2])]
+
+
+def script_path(job_id: str, name: str) -> Path:
+    """A script file directly in a video's folder (no sub-folders, no climbing out)."""
+    folder = job_folder(job_id)
+    if not folder:
+        raise KeyError(f"no video folder named {job_id!r}")
+    if "/" in name or "\\" in name or name.startswith(".") or Path(name).suffix.lower() not in SCRIPT_EXT:
+        raise ValueError("not a script file")
+    path = folder / name
+    if not path.is_file():
+        raise FileNotFoundError(f"{name} is not in {job_id}")
+    return path
+
+
 def library_path(rel: str = "") -> Path:
     """A path inside the shared library (00_Library), refusing anything outside it."""
     base = (youtube_root() / "00_Library").resolve()

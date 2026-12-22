@@ -36,6 +36,8 @@ export interface Machine {
   schedule?: Schedule
   form?: 'server' | 'laptop' | 'nas' | 'tower'
   specs?: Specs
+  /** What the machine last said about DaVinci Resolve. Absent = it has none (or no node yet). */
+  resolve?: { installed: boolean; running: boolean; ready: boolean; claude: boolean; why: string; fresh?: boolean }
 }
 
 /** What an agent is doing right now, and which outside service it is using. */
@@ -80,4 +82,5 @@ export interface Data {
   workers: Worker[]
   models: string[]
   calendar: { path: string; events: number; upcoming: CalendarEvent[] }
+  edit?: { id: number; job: string; machine: string } | null
 }

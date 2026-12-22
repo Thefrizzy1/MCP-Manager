@@ -55,6 +55,9 @@ ASK = {
     "motion": "List and specify the graphics this video needs as your brief describes.",
     "shorts": "Find the short-form moments in this video as your brief describes.",
     "upload_pack": "Prepare the upload pack for this video as your brief describes.",
+    # Hands-on turns in DaVinci run on the computer the editor was dropped on (node/plutus_node.py),
+    # never here: they are pinned to that machine, so this dispatcher is not handed one.
+    "edit": "Carry on with the cut in DaVinci Resolve as your brief describes.",
 }
 
 

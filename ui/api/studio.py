@@ -52,7 +52,7 @@ async def api_studio_action(body: ActionBody):
     """A context button on a video: hand that piece of work to its agent."""
     if not await asyncio.to_thread(jobs.job_folder, body.job):
         raise HTTPException(404, "No such video")
-    if body.action not in studio.KIND_AGENT or body.action in ("chat", "intake"):
+    if body.action not in studio.KIND_AGENT or body.action in ("chat", "intake", "edit"):
         raise HTTPException(400, "Unknown action")
     task = studio.add_task(ROOT, body.job, body.action, body.note)
     studio.post(ROOT, body.job, "system", f"Asked the {task['agent']} for: {body.action.replace('_', ' ')}", task_id=task["id"])

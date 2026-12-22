@@ -1,0 +1,1022 @@
+#!/usr/bin/env python3
+"""Film station: one button records the microphone and the camera and starts the teleprompter; afterwards
+the clip is imported, lined up with the microphone and delivered to the video's folder as one file.
+
+    python3 film_station.py --videos "/Volumes/SHARE/Videos" --plutus HOST:8766     run (settings are remembered)
+    python3 film_station.py --links                                               addresses for Stream Deck buttons
+
+With the camera on USB and Canon's EOS Utility showing its live view, Record starts the camera as well. Without
+that, press record on the camera yourself. The clip is taken from the folder EOS Utility downloads to, or from the
+memory card in a reader. The station never deletes or changes anything on the camera, the card or the share.
+
+The teleprompter needs a Plutus sign-in, kept in the macOS keychain:
+    security add-generic-password -s plutus-film -a USERNAME -w
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import secrets
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import film_sync  # noqa: E402
+import plutus_node  # noqa: E402
+
+PORT = 8798
+HOME_DIR = Path.home() / "Library/Application Support/PlutusFilm"
+TAKES = Path.home() / "Movies/Film Station"
+CLIPS = (".mp4", ".mov")
+KEYCHAIN = "plutus-film"
+
+
+# ── settings ────────────────────────────────────────────────────────────────
+class Settings:
+    def __init__(self, folder: Path) -> None:
+        self.path = folder / "settings.json"
+        try:
+            self.data = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            self.data = {}
+        if not self.data.get("key"):
+            self.set(key=secrets.token_urlsafe(18))
+
+    def get(self, name: str, default=""):
+        return self.data.get(name, default)
+
+    def set(self, **values) -> None:
+        self.data.update(values)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, indent=2))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.path)
+
+
+# ── microphone ──────────────────────────────────────────────────────────────
+def helper() -> str:
+    """film_mic, built from film_mic.swift. ffmpeg's macOS input loses pieces of sound, so it is not used for recording."""
+    own = os.environ.get("FILM_MIC") or str(Path(__file__).resolve().parent / "film_mic")
+    if not os.access(own, os.X_OK):
+        raise RuntimeError("the recorder is not built yet: run node/build_film_app.sh")
+    return own
+
+
+def microphones() -> list[str]:
+    try:
+        r = subprocess.run([helper(), "list"], capture_output=True, text=True, timeout=10)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        return []
+    return [x for x in r.stdout.splitlines() if x.strip()]
+
+
+class Mic:
+    """One microphone, uncompressed into a WAV file; without a file it only shows the level."""
+
+    def __init__(self, name: str, path: Path | None = None) -> None:
+        self.name, self.path, self.error = name, path, ""
+        self.now = (0, -120.0, -120.0)      # number, loudness, peak
+        self.news = threading.Condition()
+        self.ready = threading.Event()
+        what = ["record", name, str(path)] if path else ["listen", name]
+        self.proc = subprocess.Popen([helper(), *what], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        for line in self.proc.stdout:
+            word, _, rest = line.strip().partition(" ")
+            if word == "level":
+                loud, _, peak = rest.partition(" ")
+                with self.news:
+                    self.now = (self.now[0] + 1, float(loud), float(peak or loud))
+                    self.news.notify_all()
+            elif word == "started":
+                self.ready.set()
+            elif word == "error":
+                self.error = rest
+        self.ready.set()
+
+    def wait(self) -> None:
+        # The first time, macOS asks whether the microphone may be used.
+        self.ready.wait(60)
+        if self.error or not self.alive() or not self.ready.is_set():
+            self.stop()
+            raise RuntimeError(f"the microphone did not start: {self.error or 'no answer'}")
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def stop(self) -> None:
+        if self.alive():
+            try:
+                self.proc.stdin.write("stop\n")
+                self.proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+
+    def next(self, after: int) -> tuple[int, float, float]:
+        """The newest level, waiting for one newer than ``after``."""
+        with self.news:
+            if self.now[0] == after:
+                self.news.wait(0.5)
+            return self.now
+
+
+# ── camera through EOS Utility ──────────────────────────────────────────────
+class Camera:
+    """Canon's EOS Utility holds the camera, shows its picture and downloads clips; film_eos presses its record button."""
+
+    def __init__(self) -> None:
+        self.state, self.model, self.why = "closed", "", ""
+        self.frame, self.number, self.watched = b"", 0, 0.0
+        self.picture = "off"                # off, on, no window, not allowed
+        self.news = threading.Condition()
+        self.cable, self.feed = False, ""   # on USB; the video device Canon's webcam service offers
+        self._seen = 0.0
+
+    def _tool(self, name: str) -> str:
+        return os.environ.get(name.upper()) or str(Path(__file__).resolve().parent / name)
+
+    def plugged(self) -> None:
+        """Is the camera on the cable, and does Canon's webcam service show it as a video device?"""
+        if time.time() - self._seen < 3:
+            return
+        self._seen = time.time()
+        try:
+            usb = subprocess.run(["ioreg", "-p", "IOUSB"], capture_output=True, text=True, timeout=8).stdout
+            self.cable = "Canon" in usb
+            names = subprocess.run([self._tool("film_cam"), "list"], capture_output=True, text=True, timeout=8).stdout.splitlines()
+            self.feed = next((n for n in names if re.search(r"\bEOS\b|Canon", n)), "")
+        except (OSError, subprocess.TimeoutExpired):
+            self.feed = ""
+
+    def _do(self, what: str) -> dict:
+        own = os.environ.get("FILM_EOS") or str(Path(__file__).resolve().parent / "film_eos")
+        try:
+            return json.loads(subprocess.run([own, what], capture_output=True, text=True, timeout=15).stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return {"state": "closed"}
+
+    def look(self) -> str:
+        self.plugged()
+        d = self._do("status")
+        self.state, self.model, self.why = d["state"], d.get("model", ""), d.get("says", "")
+        return self.state
+
+    def press(self) -> None:
+        d = self._do("press")
+        if d["state"] != "pressed":
+            raise RuntimeError(d.get("says") or f"EOS Utility: {d['state']}")
+
+    def film(self) -> None:
+        """Keep the live view coming while somebody looks."""
+        own = os.environ.get("FILM_EOS") or str(Path(__file__).resolve().parent / "film_eos")
+        while True:
+            if time.time() - self.watched > 4 or (self.state == "closed" and not self.feed):
+                self.picture, self.frame = "off", b""
+                time.sleep(0.3)
+                continue
+            try:
+                # Canon's webcam service gives the picture directly; otherwise it is read off EOS Utility's live view.
+                what = [self._tool("film_cam"), "view", self.feed] if self.feed else [own, "view"]
+                p = subprocess.Popen(what, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            except OSError:
+                return
+            while time.time() - self.watched < 4:
+                head = p.stdout.read(4)
+                if len(head) < 4:
+                    break
+                body = p.stdout.read(struct.unpack(">I", head)[0])
+                with self.news:
+                    self.frame, self.number, self.picture = body, self.number + 1, "on"
+                    self.news.notify_all()
+            p.stdin.close()
+            try:
+                p.wait(3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+            p.stdout.close()
+            self.frame = b""
+            self.picture = {5: "not allowed"}.get(p.returncode, "no window")
+            time.sleep(1.5)
+
+    def next(self, after: int) -> tuple[int, bytes]:
+        self.watched = time.time()
+        with self.news:
+            if self.number == after:
+                self.news.wait(1.0)
+            return self.number, self.frame
+
+    def show(self) -> None:
+        if self.state == "not allowed":
+            self._do("ask")
+            return
+        if self.picture == "not allowed":
+            self._do("ask view")
+            return
+        if self.state == "no live view" and self._do("open")["state"] == "opened":
+            return
+        subprocess.run(["open", "-b", "com.canon.EOS-Utility-3"], capture_output=True)
+
+
+def canon_folder() -> Path | None:
+    """Where EOS Utility saves what it downloads."""
+    r = subprocess.run(["defaults", "read", "com.canon.EOS-Utility-3", "kEOSSaveFolderPath"], capture_output=True, text=True)
+    return Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
+
+
+# ── teleprompter ────────────────────────────────────────────────────────────
+class Prompter:
+    def __init__(self, host: str) -> None:
+        self.host, self.state, self.title = host, "off", ""
+        self._login = None
+        self._again = 0.0
+        self.screen: dict = {}
+        self.uploads: list[dict] = []
+
+    def login(self) -> str:
+        if self._login is None:
+            meta = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN], capture_output=True, text=True).stdout
+            user = re.search(r'"acct"<blob>="(.*)"', meta)
+            word = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN, "-w"], capture_output=True, text=True)
+            self._login = base64.b64encode(f"{user[1]}:{word.stdout.rstrip(chr(10))}".encode()).decode() \
+                if user and word.returncode == 0 else ""
+        return self._login
+
+    def sign_in(self, user: str, word: str) -> None:
+        """Try it at Plutus first; only a login that works goes into the keychain."""
+        if not re.fullmatch(r"[\w.@+-]{1,80}", user) or not word:
+            raise ValueError("fill in your Plutus name and password")
+        before, self._login = self._login, base64.b64encode(f"{user}:{word}".encode()).decode()
+        try:
+            self.call("")
+        except urllib.error.HTTPError as e:
+            self._login = before
+            raise ValueError("Plutus is locked for a while after too many tries" if e.code == 429 else
+                             "Plutus does not accept this name and password") from e
+        except OSError as e:
+            self._login = before
+            raise RuntimeError("Plutus does not answer") from e
+        # Through stdin, so the password never shows in the list of running programs.
+        subprocess.run(["security", "-i"], input=f"add-generic-password -U -s {KEYCHAIN} -a {user} -X {word.encode().hex()}\n",
+                       capture_output=True, text=True)
+        self._again = 0.0
+        self.check()
+
+    def call(self, path: str, body: dict | None = None, raw: tuple[bytes, str] | None = None, wait: int = 0) -> dict:
+        """A call to the dashboard. Paths are the teleprompter's unless they start with /api/."""
+        data, kind = raw or (json.dumps(body).encode() if body is not None else None, "application/json")
+        url = f"http://{self.host}{path}" if path.startswith("/api/") else f"http://{self.host}/api/v1/prompter{path}"
+        req = urllib.request.Request(url, data, {"Authorization": f"Basic {self.login()}", "Content-Type": kind})
+        with urllib.request.urlopen(req, timeout=wait or (30 if raw else 5)) as r:
+            return json.load(r)
+
+    def upload(self, name: str, data: bytes, video: str = "") -> str:
+        """Hand a script to Plutus, which turns Word and PDF into text. Returns its id there."""
+        edge = secrets.token_hex(16)
+        clean = re.sub(r'[\r\n"\\/]', "_", name)
+        body = (f'--{edge}\r\nContent-Disposition: form-data; name="job"\r\n\r\n{video}\r\n'
+                f'--{edge}\r\nContent-Disposition: form-data; name="file"; filename="{clean}"\r\n'
+                "Content-Type: application/octet-stream\r\n\r\n").encode() + data + f"\r\n--{edge}--\r\n".encode()
+        try:
+            return self.call("/upload", raw=(body, f"multipart/form-data; boundary={edge}"))["id"]
+        except urllib.error.HTTPError as e:
+            try:
+                why = json.load(e).get("detail")
+            except ValueError:
+                why = ""
+            raise RuntimeError(str(why or f"Plutus refused the script ({e.code})")) from e
+
+    def show(self, source: str) -> None:
+        self.call("/command", {"cmd": "load", "source": source})
+        self._again = 0.0
+
+    def check(self) -> None:
+        if not self.host:
+            self.state = "not set"
+        elif not self.login():
+            self.state, self._login = "sign in", None
+        elif time.time() >= self._again:
+            try:
+                got = self.call("")
+                screen, self.uploads = got["screen"], got.get("uploads", [])
+                self.screen = screen
+                self.state, self.title = ("ready" if screen.get("on") else "closed"), screen.get("title", "")
+            except urllib.error.HTTPError as e:
+                self.state, self._login = "sign in", None
+                # Plutus locks a computer out after repeated wrong passwords.
+                self._again = time.time() + (600 if e.code in (401, 429) else 30)
+            except (OSError, ValueError, KeyError):
+                self.state, self._again = "away", time.time() + 10
+
+    def send(self, *cmds: str) -> None:
+        for cmd in cmds:
+            self.call("/command", {"cmd": cmd})
+
+
+# What happens around a take. Each can be switched off; all are on unless set otherwise.
+STEPS = {"camera": "Start and stop the camera with Record", "fetch": "Fetch the clip from the camera",
+         "sync": "Line the microphone up with the clip", "words": "Write a transcript"}
+
+
+# ── takes ───────────────────────────────────────────────────────────────────
+class Station:
+    def __init__(self, settings: Settings, takes: Path = TAKES, camera: Camera | None = None, volumes: Path = Path("/Volumes"),
+                 canon: Path | None = None) -> None:
+        self.settings, self.takes, self.volumes, self.canon = settings, takes, volumes, canon
+        self.camera = camera or Camera()
+        self.prompter = Prompter(settings.get("plutus"))
+        self.mic: Mic | None = None
+        self.make_mic = Mic
+        self.ear: Mic | None = None         # level meter while not recording
+        self.looked = 0.0
+        self.current: dict | None = None
+        self.notes: list[str] = []
+        self.lock = threading.RLock()
+        self.importing = threading.Lock()
+        self.awake: subprocess.Popen | None = None
+        self._tried: dict[str, str] = {}
+        self._card: tuple[float, list[Path]] = (0.0, [])
+        self.plutus = "off"                 # the link to the Film page: off, on, away
+        for t in self.list():               # a take cut off by a restart is still worth finishing
+            if t["state"] == "recording":
+                self.save({**t, "state": "waiting", "note": "The station stopped during this take."})
+            elif t["state"] not in ("done", "waiting"):
+                self.save({**t, "state": "waiting"})
+
+    def does(self, step: str) -> bool:
+        return bool({**dict.fromkeys(STEPS, True), **self.settings.get("steps", {})}.get(step, True))
+
+    def camera_ready(self, wait: float = 14.0) -> bool:
+        """EOS Utility with its live view is what starts the camera. Open it if it is not there, and give it a moment."""
+        if self.camera.look() == "ready":
+            return True
+        if self.camera.state in ("closed", "no live view"):
+            self.camera.show()
+        end = time.time() + wait
+        while time.time() < end:
+            time.sleep(1.0)
+            self.camera._seen = 0.0
+            if self.camera.look() in ("ready", "blocked", "not allowed"):
+                break
+        return self.camera.state == "ready"
+
+    # storage
+    def folder(self, tid: str) -> Path:
+        if not re.fullmatch(r"\d{4}-\d\d-\d\d \d\d-\d\d-\d\d", tid):
+            raise ValueError("no such take")
+        return self.takes / tid
+
+    def save(self, take: dict) -> dict:
+        path = self.folder(take["id"]) / "take.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(take, indent=2))
+        os.replace(tmp, path)
+        return take
+
+    def load(self, tid: str) -> dict:
+        return json.loads((self.folder(tid) / "take.json").read_text())
+
+    def list(self) -> list[dict]:
+        out = []
+        for p in sorted(self.takes.glob("*/take.json"), reverse=True)[:60]:
+            try:
+                out.append(json.loads(p.read_text()))
+            except (OSError, ValueError):
+                pass
+        return out
+
+    def videos(self) -> list[str]:
+        root = Path(self.settings.get("videos") or "/nonexistent")
+        try:
+            return sorted((p.name for p in root.iterdir() if p.is_dir() and p.name[:1] not in "._"), reverse=True)
+        except OSError:
+            return []
+
+    def scripts(self) -> dict:
+        """What can go on the teleprompter: documents in the video's folder, and what Plutus already has."""
+        job = Path(self.settings.get("videos") or "/nonexistent") / (self.settings.get("video") or "-")
+        try:
+            files = [p for p in job.iterdir() if p.suffix.lower() in (".txt", ".md", ".pdf", ".docx") and p.name[:1] != "."]
+            files.sort(key=lambda p: (not re.search(r"teleprompt|read.?off|film", p.name, re.I), not re.search("script", p.name, re.I),
+                                      -p.stat().st_mtime))
+        except OSError:
+            files = []
+        return {"files": [p.name for p in files], "uploads": [{"id": u["id"], "name": u["name"]} for u in self.prompter.uploads[:30]]}
+
+    def send_script(self, source: str) -> None:
+        kind, _, ref = source.partition(":")
+        if kind == "file":
+            if ref not in self.scripts()["files"]:
+                raise ValueError("that script is not in the video's folder any more")
+            path = Path(self.settings.get("videos")) / self.settings.get("video") / ref
+            mark, sent = f"{path}|{path.stat().st_mtime}", dict(self.settings.get("sent", {}))
+            # The same unchanged file is not uploaded twice.
+            if sent.get(mark) not in [u["id"] for u in self.prompter.uploads]:
+                sent[mark] = self.prompter.upload(ref, path.read_bytes(), self.settings.get("video"))
+                self.settings.set(sent=dict(list(sent.items())[-50:]))
+            ref = sent[mark]
+        elif kind != "upload":
+            raise ValueError("choose a script first")
+        self.prompter.show(f"upload:{ref}")
+        self.prompter.check()
+
+    # recording
+    def start(self) -> dict:
+        with self.lock:
+            if self.current:
+                raise RuntimeError("already recording")
+            video, name = self.settings.get("video"), self.settings.get("mic")
+            if not name:
+                raise RuntimeError("choose a microphone first")
+            if video not in self.videos():
+                raise RuntimeError("choose a video first (is the share connected?)")
+            if shutil.disk_usage(self.takes.parent).free < 20e9:
+                raise RuntimeError("less than 20 GB is free on this computer")
+            tid = time.strftime("%Y-%m-%d %H-%M-%S")
+            folder = self.folder(tid)
+            folder.mkdir(parents=True)
+            self.notes = []
+            try:
+                mic = self.make_mic(name, folder / "mic.wav")
+                mic.wait()
+            except RuntimeError:
+                shutil.rmtree(folder, ignore_errors=True)
+                raise
+            self.mic = mic
+            take = {"id": tid, "video": video, "state": "recording", "started": time.time(), "usb": False, "note": "",
+                    "before": [c.name for c in self.card_clips()], "done": [], "progress": 0}
+            if not self.does("camera"):
+                pass                            # switched off: the camera is started by hand
+            elif self.camera_ready():
+                try:
+                    self.camera.press()
+                    take["usb"] = True
+                except RuntimeError as e:
+                    self.notes.append(f"THE CAMERA DID NOT START ({e}). Press record on the camera.")
+            else:
+                why = {"closed": "EOS Utility did not open or does not see the camera", "no live view": "EOS Utility's live view did not open",
+                       "not allowed": "Plutus may not press EOS Utility's buttons yet (allow Accessibility)"}.get(self.camera.state, self.camera.why)
+                self.notes.append(f"THE CAMERA DID NOT START: {why}. Press record on the camera.")
+            self.current = self.save(take)
+            self.awake = subprocess.Popen(["caffeinate", "-dims"]) if shutil.which("caffeinate") else None
+        self._prompt("restart", "play")
+        return take
+
+    def stop(self) -> dict:
+        self._prompt("pause")
+        with self.lock:
+            take = self.current
+            if not take:
+                raise RuntimeError("nothing is recording")
+            # The camera stops first, so the microphone covers the whole clip.
+            if take["usb"]:
+                try:
+                    self.camera.press()
+                except RuntimeError as e:
+                    self.notes.append(f"The camera did not stop ({e}). Stop it on the camera.")
+            self.mic.stop()
+            if self.awake:
+                self.awake.terminate()
+                self.awake.wait()
+            take["seconds"] = round(time.time() - take["started"], 1)
+            take["state"] = "waiting"
+            self.current, self.mic = None, None
+            self.notes = [n for n in self.notes if "did not stop" in n or "stopped" in n]
+            self.save(take)
+        threading.Thread(target=self.work, daemon=True).start()
+        return take
+
+    def _prompt(self, *cmds: str) -> None:
+        if self.prompter.state in ("ready", "closed"):
+            try:
+                self.prompter.send(*cmds)
+            except (OSError, ValueError) as e:
+                self.notes.append(f"The teleprompter did not answer ({e}).")
+
+    # importing
+    def card_clips(self) -> list[Path]:
+        when, found = self._card
+        if time.time() - when > 3:
+            found = self._look()
+            self._card = (time.time(), found)
+        return found
+
+    def _look(self) -> list[Path]:
+        found = list(self.volumes.glob("*/DCIM/*/*"))
+        if self.canon:
+            # EOS Utility puts them there or in a folder per day; one still being downloaded keeps changing.
+            found += [p for g in ("*", "*/*") for p in self.canon.glob(g)
+                      if p.suffix.lower() in CLIPS and time.time() - p.stat().st_mtime > 8 and p.stat().st_ctime > time.time() - 7 * 86400]
+        return [p for p in found if p.suffix.lower() in CLIPS and not p.name.startswith(".")]
+
+    def work(self) -> None:
+        """Finish every waiting take whose clip can be reached. One at a time."""
+        if not self.importing.acquire(blocking=False):
+            return
+        try:
+            for take in reversed(self.list()):
+                if take["state"] != "waiting" or self.current:
+                    continue
+                try:
+                    self.finish(take)
+                except Exception as e:  # noqa: BLE001 - shown on the take
+                    self.save({**take, "state": "waiting", "note": str(e)})
+        finally:
+            self.importing.release()
+
+    def finish(self, take: dict) -> None:
+        folder = self.folder(take["id"])
+        mic = folder / "mic.wav"
+        if not self.does("fetch"):              # no clip wanted: the voice itself is the take
+            self.importing.release()
+            try:
+                self.sound_only(take["id"])
+            finally:
+                self.importing.acquire()
+            return
+        mic_len = film_sync.probe(mic)["duration"]
+        used = {d["clip"] for t in self.list() for d in t["done"]}
+        fresh = [(p.name, p) for p in self.card_clips() if p.name not in take["before"] and p.name not in used]
+        # Looking again at the same clips gives the same answer.
+        seen = json.dumps(sorted({n for n, _ in fresh}))
+        if not fresh or self._tried.get(take["id"]) == seen:
+            return
+        self._tried[take["id"]] = seen
+
+        def far(item: tuple[str, Path]) -> float:
+            try:
+                return abs(film_sync.probe(item[1])["duration"] - mic_len)
+            except ValueError:
+                return 1e9
+        covered, names = 0.0, set()
+        for name, source in sorted(fresh, key=far):
+            if covered > 0.85 * mic_len:
+                break
+            if name in names:
+                continue
+            take.update(state="importing", progress=0, note="")
+            self.save(take)
+            clip = folder / name
+            try:
+                self._copy(source, clip, take)
+                length = film_sync.probe(clip)["duration"]
+            except (OSError, ValueError, RuntimeError) as e:
+                clip.unlink(missing_ok=True)
+                self._tried.pop(take["id"], None)
+                take["note"] = f"{name} could not be imported ({e})."
+                continue
+            take.update(state="syncing", progress=0)
+            self.save(take)
+            m = film_sync.match(clip, mic)
+            if not m["ok"]:
+                clip.unlink()               # our copy only; the original stays on the card
+                continue
+            names.add(name)
+            covered += max(0.0, min(mic_len, m["offset"] + length) - max(0.0, m["offset"]))
+            take.update(state="delivering", progress=0)
+            self.save(take)
+            if self.does("sync"):
+                made = folder / f"{take['id']} {Path(name).stem}.mov"
+                film_sync.combine(clip, mic, m, made)
+                to = self.deliver(made, take)
+                made.unlink()               # the clip and the mic recording stay here
+            else:                           # switched off: the clip as it is, and the microphone beside it
+                to = self.deliver(clip, take, f"{take['id']} {name}")
+                self.deliver(mic, take, f"{take['id']} {Path(name).stem} mic.wav")
+            done = {"clip": name, "file": str(to), "spread_ms": m["spread_ms"]}
+            take["done"].append(done)
+            if self.does("words"):
+                take.update(state="transcribing", progress=0)
+                self.save(take)
+                done["words"] = self.write_words(mic, to, start=max(0.0, m["offset"]), length=length)
+            self.save(take)
+        take.update(state="done" if take["done"] else "waiting", progress=0)
+        if not take["done"] and not take["note"]:
+            take["note"] = "None of the new clips has the same sound as this take."
+        self.save(take)
+
+    def write_words(self, sound: Path, beside: Path, start: float = 0.0, length: float = 0.0) -> str:
+        """What was said, as .srt and .txt next to the delivered file. '' when it could not be made:
+        a missing transcript never holds a take up."""
+        tool = os.environ.get("FILM_WORDS") or str(Path(__file__).resolve().parent / "film_words")
+        try:
+            r = subprocess.run([tool, str(sound), self.settings.get("language") or "en-US"], capture_output=True, text=True, timeout=3600)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        rows = []
+        for line in r.stdout.splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            a, b = d["start"] - start, d["end"] - start     # the file starts where the clip starts
+            if b > 0 and (not length or a < length):
+                rows.append((max(0.0, a), b, d["text"]))
+        if not rows:
+            return ""
+
+        def stamp(t: float) -> str:
+            ms = int(round(t * 1000))
+            return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+        try:
+            beside.with_suffix(".srt").write_text("".join(f"{i}\n{stamp(a)} --> {stamp(b)}\n{t}\n\n" for i, (a, b, t) in enumerate(rows, 1)))
+            beside.with_suffix(".txt").write_text("\n".join(t for _, _, t in rows) + "\n")
+        except OSError:
+            return ""
+        return beside.with_suffix(".srt").name
+
+    def _copy(self, source: Path, to: Path, take: dict) -> None:
+        size, got, shown = source.stat().st_size, 0, 0
+        if to.exists() and to.stat().st_size == size:
+            return                          # copied before something later went wrong
+        with open(source, "rb") as a, open(to, "wb") as b:
+            while chunk := a.read(8 << 20):
+                b.write(chunk)
+                got += len(chunk)
+                if got * 100 // size > shown:
+                    shown = take["progress"] = got * 100 // size
+                    self.save(take)
+            b.flush()
+            os.fsync(b.fileno())
+        if to.stat().st_size != size:
+            raise OSError("the copy is not complete")
+
+    def deliver(self, made: Path, take: dict, name: str = "") -> Path:
+        job = Path(self.settings.get("videos")) / take["video"]
+        if not job.is_dir():
+            raise RuntimeError("the video's folder is not there. Connect the share, then press Try again.")
+        folder = job / "recordings"
+        folder.mkdir(exist_ok=True)
+        name = Path(name or made.name)
+        to, n = folder / name, 2
+        while to.exists():
+            to, n = folder / f"{name.stem} ({n}){name.suffix}", n + 1
+        part = to.with_name("." + to.name + ".part")
+        try:
+            self._copy(made, part, take)
+            os.rename(part, to)
+        except OSError:
+            part.unlink(missing_ok=True)
+            raise
+        return to
+
+    def sound_only(self, tid: str) -> None:
+        """A voice-over has no clip: the microphone recording itself goes to the video's folder."""
+        if not self.importing.acquire(blocking=False):
+            raise RuntimeError("another take is being imported; try again in a moment")
+        try:
+            take = self.load(tid)
+            if take["state"] != "waiting":
+                raise RuntimeError("this take is not waiting for a clip")
+            take.update(state="delivering", progress=0, note="")
+            self.save(take)
+            try:
+                to = self.deliver(self.folder(tid) / "mic.wav", take, f"{tid} voice.wav")
+            except (OSError, RuntimeError) as e:
+                self.save({**take, "state": "waiting", "note": str(e)})
+                raise
+            done = {"clip": "", "file": str(to)}
+            take["done"].append(done)
+            if self.does("words"):
+                self.save({**take, "state": "transcribing", "progress": 0})
+                done["words"] = self.write_words(self.folder(tid) / "mic.wav", to)
+            self.save({**take, "state": "done", "progress": 0})
+        finally:
+            self.importing.release()
+
+    def listen(self) -> None:
+        """Keep the level meter alive only while somebody looks at the page."""
+        want = self.settings.get("mic") if time.time() - self.looked < 4 and not self.current else ""
+        if self.ear and (self.ear.name != want or not self.ear.alive()):
+            self.ear.stop()
+            self.ear = None
+        if want and not self.ear:
+            self.ear = self.make_mic(want)
+
+    def ears(self) -> None:
+        while True:
+            try:
+                self.listen()
+            except (OSError, RuntimeError):
+                pass
+            time.sleep(1)
+
+    def watch(self) -> None:
+        """Notice a card, a lost microphone and the teleprompter."""
+        while True:
+            try:
+                self.prompter.check()
+                if not self.current:
+                    self.camera.look()
+                mic = self.mic
+                if self.current and mic and not mic.alive() and not any("microphone" in n for n in self.notes):
+                    self.notes.append("The microphone stopped recording!")
+                if not self.current and any(t["state"] == "waiting" for t in self.list()):
+                    self.work()
+            except Exception as e:  # noqa: BLE001 - the watch must go on
+                print("watch:", e, flush=True)
+            time.sleep(4)
+
+    def retry(self, tid: str) -> None:
+        take = self.load(tid)
+        self._tried.pop(tid, None)
+        if take["state"] == "waiting":
+            threading.Thread(target=self.work, daemon=True).start()
+
+    # the Film page on Plutus
+    def remote(self, cmd: str, value: str) -> None:
+        """A button pressed on the Film page."""
+        try:
+            if cmd == "record":
+                self.start()
+            elif cmd == "stop":
+                self.stop()
+            elif cmd == "mic":
+                self.settings.set(mic=value)
+            elif cmd == "folder":
+                if value not in self.videos():
+                    raise RuntimeError(f"{value} is not on this Mac. Is the share connected?")
+                self.settings.set(video=value)
+            elif cmd == "script":
+                self.prompter.show(value)
+            elif cmd == "retry":
+                self.retry(value)
+            elif cmd == "sound_only":
+                self.sound_only(value)
+            elif cmd == "camera":
+                self.camera.show()
+            elif cmd == "step":                 # "sync=off"
+                name, _, to = value.partition("=")
+                if name in STEPS:
+                    self.settings.set(steps={**self.settings.get("steps", {}), name: to != "off"})
+        except (RuntimeError, ValueError, OSError) as e:
+            self.notes.append(str(e))
+
+    def link(self, machine: str) -> None:
+        """Report to Plutus and carry out what was pressed there. About once a second while the
+        Film page is open (the server holds each call that long), otherwise every ten seconds."""
+        after, watched, sent = -1, False, 0
+        while True:
+            try:
+                if watched:
+                    self.looked = self.camera.watched = time.time()
+                st = self.status(look=False)
+                mic = self.mic or self.ear
+                st.update(mics=microphones() if watched else [], level=list(mic.now[1:]) if mic else [],
+                          videos=self.videos()[:60] if watched else [])
+                frame = ""
+                if watched and self.camera.frame and self.camera.number != sent and len(self.camera.frame) < 250_000:
+                    frame, sent = base64.b64encode(self.camera.frame).decode(), self.camera.number
+                if self.prompter.state in ("not set", "sign in", "off"):
+                    self.plutus, watched = "off", False     # no sign-in to Plutus yet: the window asks for it
+                    time.sleep(3)
+                    continue
+                got = self.prompter.call("/api/v1/station/sync", {"machine": machine, "status": st, "frame": frame, "after": after}, wait=30)
+                after, watched, self.plutus = got["seq"], bool(got.get("watched")), "on"
+                for c in got.get("commands", []):
+                    self.remote(c["cmd"], c.get("value", ""))
+            except Exception as e:  # noqa: BLE001 - Plutus being away must not stop the station
+                self.plutus, watched = "away", False
+                print("link:", e, flush=True)
+                time.sleep(5)
+
+    def status(self, look: bool = True) -> dict:
+        take = self.current
+        if look:
+            self.looked = time.time()
+        return {"recording": bool(take), "seconds": round(time.time() - take["started"]) if take else 0,
+                "notes": self.notes[-3:],
+                "video": self.settings.get("video"), "mic": self.settings.get("mic"),
+                "camera": {"state": self.camera.state, "model": self.camera.model, "why": self.camera.why, "picture": self.camera.picture,
+                           "cable": self.camera.cable, "feed": self.camera.feed},
+                "share": bool(self.videos()), "plutus": self.plutus,
+                "rolling": bool(take and take.get("usb")), "steps": {k: self.does(k) for k in STEPS},
+                "card": any(p.is_relative_to(self.volumes) for p in self.card_clips()), "prompter": {"state": self.prompter.state, "title": self.prompter.title,
+                             **{k: self.prompter.screen.get(k) for k in ("playing", "percent", "part")}},
+                "takes": self.list()[:12]}
+
+
+# ── the page and the buttons ────────────────────────────────────────────────
+def handler(st: Station, port: int):
+    key = st.settings.get("key")
+    page = (Path(__file__).resolve().parent / "film_station.html").read_text().replace("__KEY__", key)
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def out(self, code: int, body, kind: str = "application/json") -> None:
+            data = body if isinstance(body, bytes) else (body if isinstance(body, str) else json.dumps(body)).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def local(self) -> bool:
+            # Another site pointing its own name at this computer must not get in.
+            return self.headers.get("Host", "") in (f"localhost:{port}", f"127.0.0.1:{port}")
+
+        def levels(self) -> None:
+            """The meter, as fast as the microphone gives it."""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            seen = -1
+            try:
+                while True:
+                    mic = st.mic or st.ear
+                    if not mic:
+                        self.wfile.write(b"data: -120 -120\n\n")
+                        time.sleep(0.2)
+                        continue
+                    seen, loud, peak = mic.next(seen)
+                    self.wfile.write(f"data: {loud} {peak}\n\n".encode())
+            except OSError:
+                pass                        # the page was closed
+
+        def do_GET(self):
+            url = urlparse(self.path)
+            given = (parse_qs(url.query).get("key") or [""])[0] or self.headers.get("X-Film-Key", "")
+            if not self.local():
+                return self.out(403, {"error": "open this on the computer itself"})
+            if url.path == "/":
+                return self.out(200, page, "text/html; charset=utf-8")
+            if not secrets.compare_digest(given.encode(), key.encode()):
+                return self.out(403, {"error": "wrong key"})
+            if url.path == "/status":
+                return self.out(200, st.status())
+            if url.path == "/choices":
+                return self.out(200, {"videos": st.videos(), "mics": microphones()})
+            if url.path == "/node":         # the rest of what this computer does for Plutus
+                return self.out(200, node_state())
+            if url.path == "/levels":
+                return self.levels()
+            if url.path == "/scripts":
+                return self.out(200, st.scripts())
+            if url.path == "/camera.jpg":
+                after = (parse_qs(url.query).get("after") or ["0"])[0]
+                number, frame = st.camera.next(int(after) if after.isdigit() else 0)
+                if not frame:
+                    return self.out(404, {"error": "no picture"})
+                self.send_response(200)
+                for k, v in (("Content-Type", "image/jpeg"), ("Content-Length", len(frame)), ("X-Number", number), ("Cache-Control", "no-store")):
+                    self.send_header(k, str(v))
+                self.end_headers()
+                return self.wfile.write(frame)
+            if url.path.startswith("/deck/"):     # Stream Deck's Website button can only GET
+                return self.act(url.path[6:], {})
+            self.out(404, {"error": "not here"})
+
+        def do_POST(self):
+            if not self.local() or not secrets.compare_digest(self.headers.get("X-Film-Key", "").encode(), key.encode()):
+                return self.out(403, {"error": "wrong key"})
+            url = urlparse(self.path)
+            if url.path == "/upload":
+                size = int(self.headers.get("Content-Length") or 0)
+                if size > 20 << 20:
+                    return self.out(413, {"error": "the file is over 20 MB"})
+                return self.act("upload", {"name": (parse_qs(url.query).get("name") or ["script.txt"])[0], "data": self.rfile.read(size)})
+            try:
+                body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 10000)) or b"{}")
+            except ValueError:
+                return self.out(400, {"error": "unreadable"})
+            self.act(self.path.strip("/"), body)
+
+        def act(self, what: str, body: dict) -> None:
+            try:
+                if what == "toggle":
+                    what = "stop" if st.current else "start"
+                if what == "start":
+                    st.start()
+                elif what == "stop":
+                    st.stop()
+                elif what == "choose":
+                    st.settings.set(**{k: str(body[k])[:300] for k in ("video", "mic") if k in body})
+                elif what == "retry":
+                    st.retry(str(body.get("id")))
+                elif what == "camera":
+                    st.camera.show()
+                elif what == "step":
+                    st.remote("step", f"{body.get('name')}={'on' if body.get('on') else 'off'}")
+                elif what == "sound-only":
+                    st.sound_only(str(body.get("id")))
+                elif what == "script":
+                    st.send_script(str(body.get("source")))
+                elif what == "upload":
+                    st.send_script("upload:" + st.prompter.upload(body["name"], body["data"], st.settings.get("video")))
+                elif what == "sign-in":
+                    st.prompter.sign_in(str(body.get("user", "")).strip(), str(body.get("password", "")))
+                elif what.startswith("prompter-"):
+                    st.prompter.send(what[9:])
+                    st.prompter._again = 0.0
+                else:
+                    return self.out(404, {"error": "not here"})
+                self.out(200, {"ok": True, "recording": bool(st.current)})
+            except (RuntimeError, ValueError, OSError) as e:
+                if not body:                # a Stream Deck button shows no answer, so the page does
+                    st.notes.append(str(e))
+                self.out(409, {"error": str(e)})
+
+    return H
+
+
+_NODE: dict = {"cfg": None, "at": 0.0, "state": {}}
+
+
+def node_state() -> dict:
+    """Whether Plutus is reached and the editor could work here, for the window."""
+    cfg = _NODE["cfg"]
+    if not cfg:
+        return {"node": False}
+    if time.time() - _NODE["at"] > 5:
+        _NODE["at"], _NODE["state"] = time.time(), plutus_node.resolve_state(cfg)
+    return {"node": True, "machine": cfg["machine"], "server": cfg["plutus_mcp"], "resolve": _NODE["state"]}
+
+
+def node_config() -> dict | None:
+    """The node's settings. Inside the app they live in Application Support, not in the app."""
+    home = Path.home() / "Library/Application Support/PlutusNode/node.json"
+    if not os.getenv("PLUTUS_NODE_CONFIG") and home.is_file():
+        os.environ["PLUTUS_NODE_CONFIG"] = str(home)
+    try:
+        cfg = plutus_node.load_config()
+    except (OSError, ValueError):
+        return None
+    return cfg if os.getenv("PLUTUS_NODE_CONFIG") or (plutus_node.HERE / "node.json").is_file() else None
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--videos", help="folder holding one folder per video")
+    ap.add_argument("--plutus", help="HOST:PORT of the Plutus dashboard")
+    ap.add_argument("--port", type=int, default=PORT)
+    ap.add_argument("--links", action="store_true", help="show the Stream Deck addresses")
+    ap.add_argument("--open", action="store_true", help="open the page in the browser")
+    ap.add_argument("--app", action="store_true", help="started by the app: stop when its pipe closes")
+    ap.add_argument("--node", action="store_true", help="also be this computer's Plutus node (machine report, jobs, the editor)")
+    a = ap.parse_args()
+    settings = Settings(HOME_DIR)
+    settings.set(**{k: v for k, v in (("videos", a.videos), ("plutus", a.plutus)) if v})
+    if a.links:
+        for what in ("toggle", "start", "stop", "prompter-toggle", "prompter-back", "prompter-next", "prompter-faster", "prompter-slower"):
+            print(f"{what:16} http://localhost:{a.port}/deck/{what}?key={settings.get('key')}")
+        return
+    TAKES.mkdir(parents=True, exist_ok=True)
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", a.port), BaseHTTPRequestHandler)
+    except OSError:
+        if a.open:
+            subprocess.run(["open", f"http://localhost:{a.port}/"])
+        sys.exit("The film station is already running.")
+    st = Station(settings, canon=canon_folder())
+    server.RequestHandlerClass = handler(st, a.port)
+    threading.Thread(target=st.watch, daemon=True).start()
+    threading.Thread(target=st.ears, daemon=True).start()
+    threading.Thread(target=st.camera.film, daemon=True).start()
+    cfg = node_config()
+    threading.Thread(target=st.link, args=((cfg or {}).get("machine") or plutus_node.DEFAULTS["machine"],), daemon=True).start()
+    if cfg:
+        _NODE["cfg"] = cfg
+        if a.node:
+            threading.Thread(target=plutus_node.run, args=(cfg,), daemon=True).start()
+    print(f"Film station: http://localhost:{a.port}/   (Ctrl-C stops it)", flush=True)
+    if a.open:
+        subprocess.run(["open", f"http://localhost:{a.port}/"])
+    if a.app:
+        threading.Thread(target=lambda: (sys.stdin.read(), server.shutdown()), daemon=True).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    if st.current:
+        st.stop()                           # closes the sound file properly; the import goes on next time
+    if st.ear:
+        st.ear.stop()
+
+
+if __name__ == "__main__":
+    main()

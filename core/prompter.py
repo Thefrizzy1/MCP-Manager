@@ -20,7 +20,7 @@ from core.atomic_json import read_json, write_json
 MAX_UPLOAD = 20 * 1024 * 1024
 MAX_TEXT = 400_000
 COMMANDS = ("toggle", "play", "pause", "next", "back", "restart", "faster", "slower",
-            "bigger", "smaller", "mirror", "flip", "load")
+            "bigger", "smaller", "mirror", "flip", "load", "seek")
 _ID = re.compile(r"^[0-9a-f]{12}$")
 
 
@@ -142,11 +142,15 @@ class Link:
         self.status: dict = {}
         self._waiting: set[asyncio.Event] = set()
 
-    def send(self, cmd: str, source: str = "") -> int:
+    def send(self, cmd: str, source: str = "", to: float = 0.0) -> int:
+        """``to`` is where a ``seek`` goes: 0 = the top of the script, 1 = its end."""
         if cmd not in COMMANDS:
             raise ValueError(f"unknown command {cmd!r}")
         self.seq += 1
-        self.queue.append({"seq": self.seq, "cmd": cmd, "source": source, "ts": time.time()})
+        if cmd == "seek" and self.queue and self.queue[-1]["cmd"] == "seek":
+            self.queue.pop()                    # only the newest place matters while a finger drags
+        self.queue.append({"seq": self.seq, "cmd": cmd, "source": source, "to": min(1.0, max(0.0, float(to))),
+                           "ts": time.time()})
         for ev in self._waiting:
             ev.set()
         return self.seq

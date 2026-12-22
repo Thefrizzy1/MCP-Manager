@@ -11,28 +11,42 @@ interface Command {
   seq: number
   cmd: string
   source: string
+  to?: number
 }
 interface Prefs {
   size: number
-  speed: number // lines per minute
+  speed: number // words per minute, as spoken: a line takes as long as its syllables need
+  mark: number // where the reading line sits, as a share of the screen's height
   mirror: boolean
   flip: boolean
   countdown: boolean
   wide: boolean
 }
-const PREFS: Prefs = { size: 84, speed: 22, mirror: false, flip: false, countdown: true, wide: true }
+const PREFS: Prefs = { size: 84, speed: 140, mark: 0.33, mirror: false, flip: false, countdown: true, wide: true }
 
 function loadPrefs(): Prefs {
   try {
-    return { ...PREFS, ...JSON.parse(localStorage.getItem('prompter-prefs') ?? '{}') }
+    const p = { ...PREFS, ...JSON.parse(localStorage.getItem('prompter-prefs') ?? '{}') }
+    // Before, speed was lines per minute (4 to 90). Now it is words per minute.
+    if (p.speed < 60) p.speed = clamp(Math.round(p.speed * 6.5), 60, 260)
+    return p
   } catch {
     return PREFS
   }
 }
+
+/** Roughly how many syllables a line has: groups of vowels per word, digits as they are read out. */
+export function syllables(line: string): number {
+  let n = 0
+  for (const w of line.toLowerCase().match(/[a-zà-ÿ']+|\d+/g) ?? []) {
+    if (/\d/.test(w)) n += Math.max(1, Math.round(w.length * 1.5))
+    else n += Math.max(1, (w.replace(/e$/, '').match(/[aeiouyà-ÿ]+/g) ?? []).length)
+  }
+  return n
+}
+const SYL_PER_WORD = 1.45
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
 const LINE = 1.35
-/** The reading line sits this far down the screen. */
-const MARK = 0.33
 
 /** A few seconds of silence: while it plays, Android hands a remote's media buttons to this page. */
 function silence(): string {
@@ -69,6 +83,16 @@ export function Prompter() {
   const ratio = useRef(0)
   const live = useRef({ playing, prefs, script, count })
   live.current = { playing, prefs, script, count }
+  const MARK = prefs.mark
+  /** Every spoken line: where it is and how long saying it takes. Measured again when the layout changes. */
+  const lines = useRef<{ top: number; height: number; syl: number }[]>([])
+  const measure = useCallback(() => {
+    const el = box.current
+    if (!el) return
+    lines.current = [...el.querySelectorAll<HTMLElement>('[data-syl]')]
+      .map((d) => ({ top: d.offsetTop, height: d.offsetHeight, syl: Number(d.dataset.syl) }))
+      .sort((a, b) => a.top - b.top)
+  }, [])
 
   const setPref = useCallback((change: Partial<Prefs>) => {
     setPrefs((p) => {
@@ -109,7 +133,7 @@ export function Prompter() {
   /** Where each part starts, as a scroll position that puts it on the reading line. */
   const starts = useCallback(() => {
     const el = box.current
-    return el ? parts.current.filter(Boolean).map((p) => Math.max(0, p!.offsetTop - el.clientHeight * MARK)) : []
+    return el ? parts.current.filter(Boolean).map((p) => Math.max(0, p!.offsetTop - el.clientHeight * live.current.prefs.mark)) : []
   }, [])
 
   const act = useCallback((a: string) => {
@@ -138,8 +162,8 @@ export function Prompter() {
       const el = box.current
       const slack = el ? Math.min(120, el.clientHeight * 0.15) : 100
       jump([...starts()].reverse().find((s) => s < pos.current - slack) ?? 0)
-    } else if (a === 'faster') setPref({ speed: clamp(prefs.speed + 2, 4, 90) })
-    else if (a === 'slower') setPref({ speed: clamp(prefs.speed - 2, 4, 90) })
+    } else if (a === 'faster') setPref({ speed: clamp(prefs.speed + 5, 60, 260) })
+    else if (a === 'slower') setPref({ speed: clamp(prefs.speed - 5, 60, 260) })
     else if (a === 'bigger') setPref({ size: clamp(prefs.size + 8, 32, 240) })
     else if (a === 'smaller') setPref({ size: clamp(prefs.size - 8, 32, 240) })
     else if (a === 'mirror') setPref({ mirror: !prefs.mirror })
@@ -162,12 +186,25 @@ export function Prompter() {
     let last = performance.now()
     let shown = 0
     let frame = 0
+    let v = 0 // pixels per second right now; eased, so the text never jerks between a short and a long line
+    let at = 0
+    measure()
     const step = (now: number) => {
       const el = box.current
       if (el) {
-        const { size, speed } = live.current.prefs
+        const { size, speed, mark } = live.current.prefs
         const dt = Math.min(0.1, (now - last) / 1000) // after a stall, carry on instead of leaping
-        pos.current += ((size * LINE * speed) / 60) * dt
+        // The line on the reading mark sets the pace: it passes in the time its syllables take to say.
+        const y = pos.current + el.clientHeight * mark
+        const all = lines.current
+        while (at > 0 && all[at].top > y) at--
+        while (at < all.length - 1 && all[at + 1].top <= y) at++
+        const ln = all[at]
+        const perSec = (speed * SYL_PER_WORD) / 60
+        const inLine = ln && y >= ln.top && y < ln.top + ln.height
+        const want = inLine ? ln.height / Math.max(0.35, ln.syl / perSec) : size * LINE * 2.2 // gaps and headings pass quickly
+        v = v ? v + (want - v) * Math.min(1, dt * 4) : want
+        pos.current += v * dt
         el.scrollTop = pos.current
         const max = el.scrollHeight - el.clientHeight
         ratio.current = max > 0 ? clamp(pos.current / max, 0, 1) : 0
@@ -188,7 +225,7 @@ export function Prompter() {
     }
     frame = requestAnimationFrame(step)
     return () => cancelAnimationFrame(frame)
-  }, [playing])
+  }, [playing, measure])
 
   // Bigger text or a turned tablet keeps the place in the script.
   useLayoutEffect(() => {
@@ -197,11 +234,12 @@ export function Prompter() {
       if (!el) return
       pos.current = ratio.current * Math.max(0, el.scrollHeight - el.clientHeight)
       el.scrollTop = pos.current
+      measure()
     }
     keep()
     window.addEventListener('resize', keep)
     return () => window.removeEventListener('resize', keep)
-  }, [prefs.size, prefs.wide])
+  }, [prefs.size, prefs.wide, prefs.mark, script, measure])
 
   // First script: from the address, else whatever was last sent to the screen.
   useEffect(() => {
@@ -230,7 +268,11 @@ export function Prompter() {
           setOffline(false)
           for (const c of r.commands) {
             if (c.cmd === 'load') await load(c.source)
-            else act(c.cmd)
+            else if (c.cmd === 'seek') {
+              // Somebody moved the text on the Film page: go where they put it.
+              const el = box.current
+              if (el) jump((c.to ?? 0) * Math.max(0, el.scrollHeight - el.clientHeight))
+            } else act(c.cmd)
           }
         } catch {
           setOffline(true)
@@ -242,7 +284,7 @@ export function Prompter() {
     return () => {
       stop = true
     }
-  }, [act, load])
+  }, [act, load, jump])
 
   // Tell the controls where the screen is.
   const part = (() => {
@@ -254,13 +296,42 @@ export function Prompter() {
     return script.sections[i]?.title ?? ''
   })()
   const status = useRef({})
-  status.current = { source: script?.source ?? '', title: script?.title ?? '', playing: playing || count > 0, percent: pct, part, speed: prefs.speed, size: prefs.size }
+  status.current = { source: script?.source ?? '', title: script?.title ?? '', playing: playing || count > 0, percent: pct, part, speed: prefs.speed, size: prefs.size, mark: prefs.mark }
   useEffect(() => {
-    const send = () => void api.post('/api/v1/prompter/status', status.current).catch(() => {})
+    // Often while the text moves (the Film page follows along), a sign of life every four seconds otherwise.
+    let sent = -1
+    let when = 0
+    const send = () => {
+      const now = Date.now()
+      const r = Math.round(ratio.current * 2000) / 2000
+      if (r === sent && now - when < 4000) return
+      sent = r
+      when = now
+      void api.post('/api/v1/prompter/status', { ...status.current, ratio: r }).catch(() => {})
+    }
+    when = 0
     send()
-    const t = setInterval(send, 4000)
+    const t = setInterval(send, 350)
     return () => clearInterval(t)
   }, [playing, script, prefs.speed, prefs.size])
+
+  // The red mark: drag it to where the camera's lens is behind the glass.
+  const markDrag = (e: React.PointerEvent) => {
+    e.stopPropagation()
+    const target = e.currentTarget as HTMLElement
+    target.setPointerCapture(e.pointerId)
+    const h = window.innerHeight
+    const flip = live.current.prefs.flip
+    const to = (ev: PointerEvent) => setPref({ mark: clamp((flip ? h - ev.clientY : ev.clientY) / h, 0.08, 0.8) })
+    const end = () => {
+      target.removeEventListener('pointermove', to)
+      target.removeEventListener('pointerup', end)
+      target.removeEventListener('pointercancel', end)
+    }
+    target.addEventListener('pointermove', to)
+    target.addEventListener('pointerup', end)
+    target.addEventListener('pointercancel', end)
+  }
 
   // Buttons: keyboard-style remotes and Bluetooth ones end up here.
   const learning = useRef<((key: string) => void) | null>(null)
@@ -360,7 +431,7 @@ export function Prompter() {
             }
           }}
         >
-          <div className="mx-auto px-[6vw]" style={{ maxWidth: prefs.wide ? undefined : 1000, paddingTop: `${MARK * 100}vh`, paddingBottom: '67vh' }}>
+          <div className="mx-auto px-[6vw]" style={{ maxWidth: prefs.wide ? undefined : 1000, paddingTop: `${MARK * 100}vh`, paddingBottom: `${(1 - MARK) * 100}vh` }}>
             {script?.sections.map((s, i) => (
               <section key={i} ref={(el) => { parts.current[i] = el }} style={{ fontSize: prefs.size, lineHeight: LINE }} className="font-semibold">
                 {s.title && <div className="mb-[0.2em] text-sky-300" style={{ fontSize: '0.45em' }}>{s.title}</div>}
@@ -370,7 +441,7 @@ export function Prompter() {
                   ) : /^\s*[[(].*[\])]\s*$/.test(line) ? (
                     <div key={n} className="text-amber-300" style={{ fontSize: '0.5em' }}>{line}</div>
                   ) : (
-                    <div key={n} style={{ overflowWrap: 'break-word' }}>{line}</div>
+                    <div key={n} data-syl={syllables(line)} style={{ overflowWrap: 'break-word' }}>{line}</div>
                   ),
                 )}
                 <div style={{ height: '1em' }} />
@@ -380,7 +451,17 @@ export function Prompter() {
           </div>
         </div>
         {script && (
-          <div className="pointer-events-none absolute left-0 text-red-500" style={{ top: `${MARK * 100}vh`, fontSize: prefs.size * 0.6, lineHeight: `${prefs.size * LINE}px` }}>▶</div>
+          <div
+            role="slider"
+            aria-label="Reading line. Drag it to where the camera is."
+            aria-valuenow={Math.round(MARK * 100)}
+            onPointerDown={markDrag}
+            onClick={(e) => e.stopPropagation()}
+            className="absolute left-0 flex cursor-ns-resize touch-none items-center pr-6 text-red-500"
+            style={{ top: `${MARK * 100}vh`, height: prefs.size * LINE, fontSize: Math.max(40, prefs.size * 0.6) }}
+          >
+            ▶
+          </div>
         )}
         <div className="pointer-events-none absolute bottom-0 left-0 h-1.5 bg-sky-400" style={{ width: `${pct}%` }} />
         {count > 0 && <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/60 text-[40vh] font-bold">{count}</div>}
@@ -405,7 +486,7 @@ export function Prompter() {
           <span className="min-w-10 text-center tabular-nums">{prefs.size}</span>
           <button className={btn} onClick={() => act('bigger')} aria-label="Bigger text">A+</button>
           <button className={btn} onClick={() => act('slower')} aria-label="Slower">−</button>
-          <span className="min-w-20 text-center tabular-nums">speed {prefs.speed}</span>
+          <span className="min-w-24 text-center tabular-nums">{prefs.speed} words/min</span>
           <button className={btn} onClick={() => act('faster')} aria-label="Faster">+</button>
           <button className={btn + (prefs.mirror ? ' !bg-sky-600' : '')} onClick={() => act('mirror')}>Mirror</button>
           <button className={btn + (prefs.flip ? ' !bg-sky-600' : '')} onClick={() => act('flip')}>Flip</button>

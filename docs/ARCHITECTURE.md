@@ -169,6 +169,7 @@ core/                Cross-cutting logic, deliberately UI/transport-agnostic.
     studio.py              Tasks per video, chat threads and agent runs (SQLite).
     node_jobs.py           The queue of work for machines, work hours, wake planning.
     prompter.py            Teleprompter scripts, uploads and the remote-control link.
+    station.py             The link between a film station (the node on the Mac) and the Film page.
     organiser.py           Moves videos that are live from the open jobs to the archive.
     lab_board.py           Models the lab should test and how far each got.
     jobs.py                Job board: one job per NAS video folder, stage read off

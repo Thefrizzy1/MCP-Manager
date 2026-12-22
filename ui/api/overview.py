@@ -106,9 +106,17 @@ def _overview() -> dict:
     doing = _machine_activities([m["id"] for m in machines], node_jobs.jobs(ROOT, status="running"))
     for m in machines:
         m["activity"] = doing.get(m["id"])
+    workers = _with_activity(fleet.workers(ROOT, _live_workers(lab), states), states)
+    edit = studio.edit_open(ROOT)
+    for w in workers if edit else ():
+        if w["id"] == "editor":                   # at the desk for the whole edit, also between two messages
+            w.update(busy=True, at=edit["machine"], since=w["since"] or edit["started"],
+                     text=f"editing · {edit['job'][9:] or edit['job']}",
+                     activity=w.get("activity") or studio.clean_activity("edit", "davinci", "At the edit desk"))
     return {
         "machines": machines,
-        "workers": _with_activity(fleet.workers(ROOT, _live_workers(lab), states), states),
+        "workers": workers,
+        "edit": edit or None,
         "models": list(fleet.MODELS),
         "calendar": {"path": f"/calendar/{calendar_feed.token(ROOT)}.ics", "events": len(events),
                      "upcoming": [e for e in events if e["date"] >= _today()][:12]},

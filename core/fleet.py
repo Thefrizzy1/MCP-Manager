@@ -170,6 +170,27 @@ def register_machine(root: Path, machine_id: str, name: str = "", role: str = ""
     return row
 
 
+RESOLVE_FRESH = 90               # a machine's word on DaVinci is trusted this long
+
+
+def report_resolve(root: Path, machine_id: str, state: dict) -> dict:
+    """A machine says whether DaVinci Resolve is there, running, and reachable for the editor."""
+    mid = (machine_id or "").strip().lower()
+    data = _load(root)
+    row = data["machines"].get(mid) or {"id": mid, "name": mid}
+    new = {"installed": bool(state.get("installed")), "running": bool(state.get("running")),
+           "ready": bool(state.get("ready")), "claude": bool(state.get("claude", True)),
+           "why": str(state.get("why") or "")[:200], "ts": int(time.time())}
+    changed = {k: v for k, v in new.items() if k != "ts"} != {k: v for k, v in (row.get("resolve") or {}).items() if k != "ts"}
+    # Written on a change, else at most every half minute: this arrives every few seconds.
+    if changed or new["ts"] - int((row.get("resolve") or {}).get("ts", 0)) > 30:
+        row["resolve"] = new
+        row["seen"] = new["ts"]
+        data["machines"][mid] = row
+        write_json(_path(root), data)
+    return new
+
+
 def report_machine(root: Path, machine_id: str, specs: dict | None = None, doing: str = "",
                    next_up: str = "") -> dict:
     """A machine's sign of life: resources, current work, next planned work."""
@@ -289,6 +310,10 @@ def machines(root: Path, self_disk: str = "/") -> list[dict]:
             continue
         r = dict(row)
         r["online"] = bool(r.get("seen")) and now - r["seen"] < ONLINE_WINDOW
+        if r.get("resolve"):                     # what it last said stays known while it is off; "ready" does not
+            fresh = now - r["resolve"].get("ts", 0) < RESOLVE_FRESH
+            r["resolve"] = dict(r["resolve"], running=fresh and r["resolve"]["running"],
+                                ready=fresh and r["resolve"]["ready"], fresh=fresh)
         rows.append(r)
     return rows
 

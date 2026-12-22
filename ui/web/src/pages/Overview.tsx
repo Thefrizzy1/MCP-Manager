@@ -9,7 +9,8 @@ import { Button } from '@/components/ui/Button'
 import { Drawer } from '@/components/ui/Drawer'
 import { useToast } from '@/components/ui/Toast'
 import { WORKER_RAMP } from '@/components/PixelArt'
-import { Floor } from '@/components/overview/Floor'
+import { Floor, canEdit } from '@/components/overview/Floor'
+import { EditorDesk } from '@/components/overview/EditorDesk'
 import { ago } from '@/lib/format'
 import { ActivityIcon, ServiceMark, SERVICE_NAME, activityOf } from '@/components/overview/activity'
 import type { Data, Machine, Schedule, Worker } from '@/components/overview/types'
@@ -249,6 +250,9 @@ export function Overview() {
   const toast = useToast()
   const qc = useQueryClient()
   const [open, setOpen] = useState<{ kind: 'machine' | 'worker'; id: string } | null>(null)
+  // The editor was dropped on this computer and has not been told which video yet.
+  const [pick, setPick] = useState<string>('')
+  const [refused, setRefused] = useState('')
   const { data } = useQuery({
     queryKey: ['overview'],
     queryFn: () => api.get<Data>('/api/v1/overview'),
@@ -256,10 +260,13 @@ export function Overview() {
   })
   const feed = data ? `${window.location.origin}${data.calendar.path}` : ''
 
-  async function post(path: string, body: unknown) {
+  async function post(path: string, body: unknown, other = false) {
     try {
-      qc.setQueryData(['overview'], await api.post<Data>(path, body))
-      toast.success('Saved.')
+      const got = await api.post<Data>(path, body)
+      // Most posts answer with the whole overview; one that does not just asks for it again.
+      if (other) await qc.invalidateQueries({ queryKey: ['overview'] })
+      else qc.setQueryData(['overview'], got)
+      if (!other) toast.success('Saved.')
     } catch (e) {
       toast.error(String(e))
     }
@@ -284,8 +291,32 @@ export function Overview() {
         ) : (
           <div className="space-y-5">
             <Card className="px-2 py-4">
-              <Floor data={data} onMachine={(id) => setOpen({ kind: 'machine', id })} onWorker={(id) => setOpen({ kind: 'worker', id })} />
+              <Floor
+                data={data}
+                onMachine={(id) => setOpen({ kind: 'machine', id })}
+                onWorker={(id) => setOpen({ kind: 'worker', id })}
+                onDropEditor={(m) => {
+                  if (!m) return
+                  if (data.edit && data.edit.machine !== m.id && canEdit(m)) {
+                    // Mid-edit: the same video moves with the editor to the other computer.
+                    void post('/api/v1/edit/start', { machine: m.id, job: data.edit.job }, true).then(() => qc.invalidateQueries({ queryKey: ['edit'] }))
+                    return
+                  }
+                  setRefused(canEdit(m) ? '' : `${m.name} has no DaVinci Resolve, so I cannot edit there. Drop me on a computer that has it.`)
+                  setPick(canEdit(m) && !data.edit ? m.id : '')
+                }}
+              />
             </Card>
+
+            <EditorDesk
+              pick={data.machines.find((m) => m.id === pick) ?? null}
+              refused={refused}
+              machines={data.machines}
+              onClose={() => {
+                setPick('')
+                setRefused('')
+              }}
+            />
 
             <Card>
               <CardHeader

@@ -27,7 +27,9 @@ KIND_AGENT = {
     "research": "researcher", "script": "writer",
     "thumbnail": "thumbnail", "edit_plan": "editor", "motion": "motion",
     "shorts": "shorts", "upload_pack": "publisher",
+    "edit": "editor",                   # hands-on editing in DaVinci, on the machine it was dropped on
 }
+MANY = ("chat", "edit")                 # kinds where every request is its own task
 OPEN = ("queued", "running")
 CLOSED_OK = ("done", "not_required", "approved")
 STATUSES = OPEN + CLOSED_OK + ("failed", "cancelled")
@@ -54,6 +56,9 @@ CREATE INDEX IF NOT EXISTS runs_agent ON runs(agent, id);
 CREATE TABLE IF NOT EXISTS activity (
   agent TEXT PRIMARY KEY, kind TEXT NOT NULL, service TEXT NOT NULL DEFAULT '',
   label TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS edits (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, machine TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open',
+  session TEXT NOT NULL DEFAULT '', started INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0);
 """
 
 
@@ -63,6 +68,8 @@ def _connect(root: Path) -> sqlite3.Connection:
     con = sqlite3.connect(path, timeout=20)
     con.row_factory = sqlite3.Row
     con.executescript(_SCHEMA)
+    if "target" not in {r["name"] for r in con.execute("PRAGMA table_info(tasks)")}:
+        con.execute("ALTER TABLE tasks ADD COLUMN target TEXT NOT NULL DEFAULT ''")
     return con
 
 
@@ -72,28 +79,29 @@ def _row(r) -> dict:
 
 # ── tasks ────────────────────────────────────────────────────────────────────
 def add_task(root: Path, job: str, kind: str, instruction: str = "", after: int | None = None,
-             status: str = "queued", reason: str = "") -> dict:
+             status: str = "queued", reason: str = "", target: str = "") -> dict:
     """Give an agent work on a video. An open task of the same kind for the same
-    video is returned instead of adding a second one (chat messages excepted)."""
+    video is returned instead of adding a second one (chat messages excepted).
+    ``target`` pins the task to one machine: only that machine's dispatcher gets it."""
     if kind not in KIND_AGENT:
         raise ValueError(f"kind must be one of {', '.join(KIND_AGENT)}")
     if status not in ("queued", "not_required"):
         raise ValueError("a new task is queued or not_required")
     now = int(time.time())
     with _LOCK, _connect(root) as con:
-        if kind != "chat":
+        if kind not in MANY:
             cur = con.execute("SELECT * FROM tasks WHERE job=? AND kind=? AND status IN ('queued','running')",
                               (job, kind)).fetchone()
             if cur:
                 return _row(cur)
-        c = con.execute("INSERT INTO tasks(job,kind,agent,status,instruction,reason,after,created,finished) "
-                        "VALUES(?,?,?,?,?,?,?,?,?)",
+        c = con.execute("INSERT INTO tasks(job,kind,agent,status,instruction,reason,after,created,finished,target) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?)",
                         (job, kind, KIND_AGENT[kind], status, instruction[:20000], reason[:1000], after, now,
-                         now if status == "not_required" else 0))
+                         now if status == "not_required" else 0, target))
         return _row(con.execute("SELECT * FROM tasks WHERE id=?", (c.lastrowid,)).fetchone())
 
 
-def next_task(root: Path, agents: list[str], machine: str = "") -> dict:
+def next_task(root: Path, agents: list[str], machine: str = "", kinds: list[str] | None = None) -> dict:
     """The oldest queued task one of these agents can start now, marked running.
 
     A task that waits for another starts only once that one ended well (done,
@@ -108,6 +116,8 @@ def next_task(root: Path, agents: list[str], machine: str = "") -> dict:
         rows = con.execute(f"SELECT * FROM tasks WHERE status='queued' AND agent IN ({marks}) ORDER BY "
                            "CASE kind WHEN 'chat' THEN 0 WHEN 'intake' THEN 1 ELSE 2 END, id", agents).fetchall()
         for r in rows:
+            if (r["target"] and r["target"] != machine) or (kinds and r["kind"] not in kinds):
+                continue                            # pinned to another machine, or not this dispatcher's kind of work
             if r["after"]:
                 dep = con.execute("SELECT status FROM tasks WHERE id=?", (r["after"],)).fetchone()
                 if dep and dep["status"] not in CLOSED_OK:
@@ -206,6 +216,62 @@ def thread(root: Path, thread_id: str, limit: int = 80) -> list[dict]:
     with _LOCK, _connect(root) as con:
         rows = con.execute("SELECT * FROM messages WHERE thread=? ORDER BY id DESC LIMIT ?", (thread_id, limit)).fetchall()
     return [_row(r) for r in reversed(rows)]
+
+
+# ── hands-on edits: the Senior Editor at one machine, on one video ───────────
+def edit_thread(job: str) -> str:
+    """The chat of a video's edit. One per video, so coming back later continues it."""
+    return f"edit:{job}"
+
+
+def edit_open(root: Path) -> dict:
+    """The edit going on right now, or {}. There is one editor, so at most one."""
+    with _LOCK, _connect(root) as con:
+        return _row(con.execute("SELECT * FROM edits WHERE status='open' ORDER BY id DESC LIMIT 1").fetchone())
+
+
+def edit_start(root: Path, job: str, machine: str) -> dict:
+    """Put the editor on a video at a machine. The same video again moves it to
+    the new machine; another video while one is open is refused."""
+    now = int(time.time())
+    with _LOCK, _connect(root) as con:
+        cur = con.execute("SELECT * FROM edits WHERE status='open' ORDER BY id DESC LIMIT 1").fetchone()
+        if cur and cur["job"] != job:
+            raise ValueError(f"the editor is still on {cur['job'][9:] or cur['job']}. Finish that one first.")
+        if cur:
+            if cur["machine"] != machine:           # a session lives on one machine: start a new one there
+                con.execute("UPDATE edits SET machine=?, session='' WHERE id=?", (machine, cur["id"]))
+                con.execute("UPDATE tasks SET target=? WHERE job=? AND kind='edit' AND status='queued'", (machine, job))
+            return _row(con.execute("SELECT * FROM edits WHERE id=?", (cur["id"],)).fetchone())
+        c = con.execute("INSERT INTO edits(job,machine,started) VALUES(?,?,?)", (job, machine, now))
+        return _row(con.execute("SELECT * FROM edits WHERE id=?", (c.lastrowid,)).fetchone())
+
+
+def edit_done(root: Path, edit_id: int) -> dict:
+    """The editor leaves. What it was still asked and had not started is dropped."""
+    now = int(time.time())
+    with _LOCK, _connect(root) as con:
+        e = con.execute("SELECT * FROM edits WHERE id=?", (edit_id,)).fetchone()
+        if not e:
+            raise KeyError(f"no edit {edit_id}")
+        con.execute("UPDATE edits SET status='done', ended=? WHERE id=?", (now, edit_id))
+        con.execute("UPDATE tasks SET status='cancelled', finished=? WHERE job=? AND kind='edit' AND status='queued'",
+                    (now, e["job"]))
+        return _row(con.execute("SELECT * FROM edits WHERE id=?", (edit_id,)).fetchone())
+
+
+def edit_session(root: Path, edit_id: int, session: str) -> None:
+    """Remember the editor's session on its machine, so the next message continues it."""
+    with _LOCK, _connect(root) as con:
+        con.execute("UPDATE edits SET session=? WHERE id=?", (session[:80], edit_id))
+
+
+def edits(root: Path, job: str = "", limit: int = 20) -> list[dict]:
+    q, args = "SELECT * FROM edits", []
+    if job:
+        q, args = q + " WHERE job=?", [job]
+    with _LOCK, _connect(root) as con:
+        return [_row(r) for r in con.execute(q + " ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()]
 
 
 # ── agent timelines ──────────────────────────────────────────────────────────

@@ -8,6 +8,10 @@ the result. It can do a few fixed kinds of job and nothing else:
   wake        send a wake-on-LAN packet to another machine on this network
   comfy_test  run given prompts on this machine's ComfyUI and measure time and VRAM
 
+On a computer with DaVinci Resolve it is also where the Senior Editor works: it tells
+the server whether DaVinci can be reached, and runs the editor's turns as Claude
+sessions that drive DaVinci here (see "the editor" below).
+
 When the server says the machine may power off (the server switched it on, its
 work is done) and nobody has touched mouse or keyboard for a while, it shuts
 the machine down. A machine a person switched on is never shut down.
@@ -27,12 +31,19 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+
+
+def state_dir() -> Path:
+    """Where this node keeps its own files: next to its settings, never inside an app."""
+    return Path(os.getenv("PLUTUS_NODE_CONFIG", HERE / "node.json")).parent
 DEFAULTS = {
     "plutus_mcp": "http://localhost:8765/mcp",
     "machine": socket.gethostname().lower(),
@@ -51,6 +62,11 @@ DEFAULTS = {
     "role": "",                         # one sentence: what this machine is for
     "can": [],                          # what it can do, as short lines
     "form": "",                         # how it is drawn: "server" or "laptop"
+    "edit": "auto",                     # host the Senior Editor: "auto" = when DaVinci Resolve is installed
+    "claude_bin": "",                   # the Claude CLI; "" = look for it
+    "resolve_mcp": {},                  # the DaVinci MCP server: {"command", "args", "env"}; {} = from ~/.claude.json
+    "videos_dir": "",                   # where the open video folders are on this computer (the mounted share)
+    "edit_minutes": 60,                 # longest one turn of the editor may take
 }
 WIN = platform.system() == "Windows"
 MAC = platform.system() == "Darwin"
@@ -76,6 +92,9 @@ def log(msg: str) -> None:
 
 
 # ── talking to Plutus (MCP over HTTP) ────────────────────────────────────────
+_SESSIONS: dict = {}              # (server, thread) -> session id, so frequent callers do not greet every time
+
+
 def plutus(cfg: dict, tool: str, args: dict | None = None, timeout: int = 40) -> str:
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     if os.getenv("PLUTUS_MCP_TOKEN"):
@@ -89,11 +108,23 @@ def plutus(cfg: dict, tool: str, args: dict | None = None, timeout: int = 40) ->
             m = re.search(r"\{.*\}", text, re.S)
             return r.headers.get("Mcp-Session-Id", sid), (json.loads(m.group(0)) if m else {})
 
-    sid, _ = post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-        "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "plutus-node", "version": "1"}}})
-    post({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid)
-    _, res = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                   "params": {"name": tool, "arguments": {"params": args or {}}}}, sid)
+    def call(sid: str):
+        return post({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                     "params": {"name": tool, "arguments": {"params": args or {}}}}, sid)[1]
+
+    key = (cfg["plutus_mcp"], threading.get_ident())
+    res = None
+    if _SESSIONS.get(key):
+        try:
+            res = call(_SESSIONS[key])
+        except urllib.error.HTTPError:          # the server restarted and forgot the session
+            _SESSIONS.pop(key, None)
+    if res is None:
+        sid, _ = post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "plutus-node", "version": "1"}}})
+        post({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid)
+        _SESSIONS[key] = sid
+        res = call(sid)
     if "error" in res:
         raise RuntimeError(f"{tool}: {res['error']}")
     text = "\n".join(c.get("text", "") for c in res.get("result", {}).get("content", []))
@@ -448,6 +479,266 @@ def do_render_html(cfg: dict, payload: dict, job_id: int = 0) -> dict:
     return {"ok": True, "saved": payload.get("out", ""), "bytes": len(png)}
 
 
+# ── the editor: Claude sessions that drive DaVinci Resolve on this computer ──
+RESOLVE_APPS = (["/Applications/DaVinci Resolve/DaVinci Resolve.app", "/Applications/DaVinci Resolve.app"] if MAC else
+                [r"C:\Program Files\Blackmagic Design\DaVinci Resolve\Resolve.exe"] if WIN else ["/opt/resolve/bin/resolve"])
+MODEL_FLAG = {"opus": "opus", "sonnet": "sonnet", "haiku": "haiku"}
+_EDIT: dict = {"probe": (0.0, False), "opened": 0.0, "no_claude": (0.0, ""), "told": ""}
+
+
+def resolve_app() -> str:
+    return next((p for p in RESOLVE_APPS if os.path.exists(p)), "")
+
+
+def resolve_running() -> bool:
+    try:
+        if WIN:
+            out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq Resolve.exe", "/NH"], capture_output=True, text=True, timeout=15).stdout
+            return "Resolve.exe" in out
+        pat = "DaVinci Resolve.app/Contents/MacOS/Resolve" if MAC else "/opt/resolve/bin/resolve"
+        return subprocess.run(["pgrep", "-f", pat], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def resolve_mcp(cfg: dict) -> dict:
+    """How to start the DaVinci MCP server here: from node.json, else as Claude Code has it."""
+    if cfg.get("resolve_mcp"):
+        return cfg["resolve_mcp"]
+    try:
+        servers = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8")).get("mcpServers") or {}
+    except (OSError, ValueError):
+        return {}
+    hit = next((v for k, v in servers.items() if "resolve" in k.lower() and v.get("command")), {})
+    return {k: hit[k] for k in ("command", "args", "env") if k in hit}
+
+
+def bridge_on() -> bool:
+    """The in-app bridge (Workspace > Scripts > resolve_bridge) listens on a local port while it runs."""
+    port = 49632
+    try:
+        path = os.getenv("DAVINCI_RESOLVE_BRIDGE_CONFIG") or Path.home() / ".config/davinci-resolve-mcp/bridge.json"
+        port = int(json.loads(Path(path).read_text(encoding="utf-8")).get("port", port))
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.5):
+            return True
+    except OSError:
+        return False
+
+
+def scripting_on(cfg: dict) -> bool:
+    """DaVinci Resolve Studio answers scripts from outside directly. Asked at most every 20 seconds."""
+    when, last = _EDIT["probe"]
+    if time.time() - when < 20:
+        return last
+    mcp, ok = resolve_mcp(cfg), False
+    env = mcp.get("env") or {}
+    if mcp.get("command") and env.get("RESOLVE_SCRIPT_API"):
+        code = ("import sys,os;sys.path.insert(0,os.path.join(os.environ['RESOLVE_SCRIPT_API'],'Modules'));"
+                "import DaVinciResolveScript as d;print('ok' if d.scriptapp('Resolve') else 'no')")
+        try:
+            out = subprocess.run([mcp["command"], "-c", code], capture_output=True, text=True, timeout=12,
+                                 env={**os.environ, **env}).stdout
+            ok = out.strip() == "ok"
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+    _EDIT["probe"] = (time.time(), ok)
+    return ok
+
+
+def claude_bin(cfg: dict) -> str:
+    if cfg.get("claude_bin"):
+        return cfg["claude_bin"] if os.path.exists(cfg["claude_bin"]) else ""
+    found = shutil.which("claude") or ""
+    if not found and MAC:                           # the desktop app brings its own
+        hits = sorted((Path.home() / "Library/Application Support/Claude/claude-code").glob("*/*/claude.app/Contents/MacOS/claude"))
+        found = str(hits[-1]) if hits else ""
+    if not found:
+        for cand in (Path.home() / ".local/bin/claude", Path.home() / ".claude/local/claude",
+                     Path.home() / "AppData/Roaming/npm/claude.cmd", Path.home() / ".local/bin/claude.exe"):
+            if cand.exists():
+                found = str(cand)
+                break
+    return found
+
+
+def resolve_state(cfg: dict) -> dict:
+    """What the server needs to know before it sends the editor here."""
+    installed = bool(resolve_app())
+    running = installed and resolve_running()
+    ready = running and (bridge_on() or scripting_on(cfg))
+    cli = claude_bin(cfg)
+    until, why = _EDIT["no_claude"]
+    claude = bool(cli) and time.time() >= until
+    if not cli:
+        why = "Claude Code is not installed here."
+    elif not resolve_mcp(cfg).get("command"):
+        claude, why = False, "The DaVinci connector is not set up here (resolve_mcp in node.json)."
+    return {"installed": installed, "running": running, "ready": ready, "claude": claude, "why": "" if claude else why}
+
+
+def open_resolve() -> None:
+    """Start DaVinci Resolve, at most every two minutes."""
+    if time.time() - _EDIT["opened"] < 120:
+        return
+    _EDIT["opened"] = time.time()
+    app = resolve_app()
+    try:
+        if MAC:
+            subprocess.Popen(["open", "-g", app])
+        elif WIN:
+            os.startfile(app)                       # noqa: S606 - a fixed, installed program
+        else:
+            subprocess.Popen([app], start_new_session=True)
+        log("opening DaVinci Resolve for the editor")
+    except OSError as e:
+        log(f"could not open DaVinci Resolve: {e}")
+
+
+def start_bridge() -> None:
+    """Switch the bridge on by clicking it in DaVinci's own menu (Workspace > Scripts > resolve_bridge).
+    macOS only, needs Accessibility for this program, and is tried at most every 40 seconds. When it
+    does not work the owner sees in the chat what to click."""
+    if not MAC or time.time() - _EDIT.get("bridged", 0.0) < 40:
+        return
+    _EDIT["bridged"] = time.time()
+    script = '''tell application "System Events" to tell process "Resolve"
+  set scripts to menu 1 of menu item "Scripts" of menu 1 of menu bar item "Workspace" of menu bar 1
+  repeat with entry in (every menu item of scripts)
+    if name of entry contains "resolve_bridge" then
+      click entry
+      return "clicked"
+    end if
+  end repeat
+  repeat with entry in (every menu item of scripts)
+    try
+      click (first menu item of menu 1 of entry whose name contains "resolve_bridge")
+      return "clicked"
+    end try
+  end repeat
+end tell'''
+    try:
+        out = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=20)
+        log("bridge: " + (out.stdout.strip() or out.stderr.strip() or "not found in the menu")[:160])
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"bridge: could not reach DaVinci's menu: {e}")
+
+
+def job_folder_here(cfg: dict, job: str) -> str:
+    """The video's folder as this computer sees it, or '' when the share is not connected."""
+    roots = [cfg.get("videos_dir") or ""]
+    if MAC:                                         # the film station on this Mac knows the same folder
+        try:
+            roots.append(json.loads((Path.home() / "Library/Application Support/PlutusFilm/settings.json").read_text()).get("videos", ""))
+        except (OSError, ValueError):
+            pass
+    for r in filter(None, roots):
+        if (Path(r) / job).is_dir():
+            return str(Path(r) / job)
+    return ""
+
+
+def run_edit_turn(cfg: dict, turn: dict) -> dict:
+    """One turn of the editor as a Claude session. Returns what to report: ok, text, session, again."""
+    job = turn["task"]["job"]
+    folder = job_folder_here(cfg, job)
+    work = state_dir() / "edits" / re.sub(r"[^\w .-]+", "_", job)
+    work.mkdir(parents=True, exist_ok=True)
+    plutus_server: dict = {"type": "http", "url": cfg["plutus_mcp"]}
+    if os.getenv("PLUTUS_MCP_TOKEN"):
+        plutus_server["headers"] = {"Authorization": "Bearer " + os.environ["PLUTUS_MCP_TOKEN"]}
+    conf = work / "mcp.json"
+    conf.write_text(json.dumps({"mcpServers": {"plutus": plutus_server, "davinci-resolve": {"type": "stdio", **resolve_mcp(cfg)}}}))
+    if not WIN:
+        conf.chmod(0o600)
+    prompt = turn["prompt"].replace("{folder}", folder or "(not connected on this computer: say so, and ask for the share to be connected)")
+    allowed = list(turn.get("allowed") or []) + ["mcp__davinci-resolve", "Read", "Glob", "Grep"]
+
+    def session(resume: str) -> dict:
+        cmd = [claude_bin(cfg), "-p", prompt, "--output-format", "json", "--permission-mode", "acceptEdits",
+               "--mcp-config", str(conf), "--strict-mcp-config", "--allowedTools", ",".join(allowed)]
+        if folder:
+            cmd += ["--add-dir", folder]
+        if resume:
+            cmd += ["--resume", resume]
+        if MODEL_FLAG.get(turn.get("model", "")):
+            cmd += ["--model", MODEL_FLAG[turn["model"]]]
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC")) and k != "PLUTUS_MCP_TOKEN"}
+        try:
+            r = subprocess.run(cmd, cwd=str(work), env=env, capture_output=True, text=True, timeout=int(cfg["edit_minutes"]) * 60)
+        except subprocess.TimeoutExpired:
+            return {"is_error": True, "result": f"I stopped after {cfg['edit_minutes']} minutes on this step. Tell me to carry on, or what to change."}
+        (work / "last.json").write_text(r.stdout[-200000:])
+        for start in (0, r.stdout.find("\n{") + 1):
+            try:
+                data = json.loads(r.stdout[start:])
+                if isinstance(data, dict):
+                    return data
+            except ValueError:
+                continue
+        return {"is_error": True, "result": (r.stderr or r.stdout or "the session ended without an answer").strip()[-600:]}
+
+    res = session(turn.get("resume", ""))
+    text = str(res.get("result") or "").strip()
+    if turn.get("resume") and res.get("is_error") and "session" in text.lower():
+        res = session("")                           # the old session is gone here: start from the log
+        text = str(res.get("result") or "").strip()
+    low = text.lower()
+    if res.get("is_error") and ("not logged in" in low or "/login" in low or "authenticate" in low or "oauth" in low):
+        how = f'Open a terminal on this computer and run:  "{claude_bin(cfg)}" /login'
+        _EDIT["no_claude"] = (time.time() + 60, "Claude is not signed in here. " + how)
+        first = _EDIT["told"] != "login"
+        _EDIT["told"] = "login"
+        return {"ok": False, "again": True, "text": ("Claude is not signed in on this computer, so I cannot start. " + how) if first else ""}
+    if res.get("is_error") and (res.get("api_error_status") == 429 or "usage limit" in low or "limit reached" in low):
+        _EDIT["no_claude"] = (time.time() + 900, "The Claude usage limit is reached. I carry on when it resets.")
+        first = _EDIT["told"] != "limit"
+        _EDIT["told"] = "limit"
+        return {"ok": False, "again": True, "text": f"The Claude usage limit is reached ({text[:200]}). I carry on by myself when it resets." if first else ""}
+    _EDIT["told"] = ""
+    if res.get("is_error") or not text:
+        return {"ok": False, "text": "Something went wrong on my side: " + (text or "the session ended without an answer")[:1500],
+                "session": str(res.get("session_id") or "")}
+    return {"ok": True, "text": text[-12000:], "session": str(res.get("session_id") or "")}
+
+
+def edit_tick(cfg: dict) -> float:
+    """Tell the server about DaVinci, do a turn if one waits. Returns seconds until the next look."""
+    state = resolve_state(cfg)
+    ask = json.loads(plutus(cfg, "edit_next", {"machine": cfg["machine"], "resolve_json": json.dumps(state)}) or "{}")
+    if ask.get("open") and ask.get("waiting") and state["installed"] and not state["running"]:
+        open_resolve()
+    elif ask.get("open") and ask.get("waiting") and state["running"] and not state["ready"]:
+        start_bridge()
+    turn = ask if ask.get("task") else None
+    if not turn:
+        return 4.0 if ask.get("open") else 20.0
+    log(f"editor: turn {turn['task']['id']} on {turn['task']['job']}")
+    try:
+        out = run_edit_turn(cfg, turn)
+    except Exception as e:                          # noqa: BLE001 - the owner must hear about it in the chat
+        out = {"ok": False, "text": f"Something went wrong on this computer: {e}"}
+    plutus(cfg, "edit_report", {"task_id": turn["task"]["id"], "ok": bool(out.get("ok")), "text": out.get("text", ""),
+                                "session": out.get("session", ""), "again": bool(out.get("again"))})
+    return 1.0
+
+
+def edit_loop(cfg: dict) -> None:
+    while True:
+        try:
+            wait = edit_tick(cfg)
+        except Exception as e:                      # noqa: BLE001 - keep looking
+            log(f"editor: could not reach Plutus or finish the round: {e}")
+            wait = 20.0
+        time.sleep(wait)
+
+
+def hosts_editor(cfg: dict) -> bool:
+    return cfg["edit"] is True or (cfg["edit"] == "auto" and bool(resolve_app()))
+
+
 HANDLERS = {"wake": do_wake, "comfy_test": do_comfy_test, "render_html": do_render_html}
 
 
@@ -491,10 +782,15 @@ def tick(cfg: dict, doing: str = "") -> str:
 
 
 def main() -> int:
-    cfg = load_config()
-    once = len(sys.argv) > 1 and sys.argv[1] == "once"
+    return run(load_config(), len(sys.argv) > 1 and sys.argv[1] == "once")
+
+
+def run(cfg: dict, once: bool = False) -> int:
     log(f"node {cfg['machine']} -> {cfg['plutus_mcp']} (does: {', '.join(cfg['kinds']) or 'reporting only'})")
     described = False
+    if hosts_editor(cfg) and not once:
+        threading.Thread(target=edit_loop, args=(cfg,), daemon=True).start()
+        log("the Senior Editor can work here (DaVinci Resolve is installed)")
     while True:
         try:
             if not described and cfg["report"] and (cfg["name"] or cfg["role"] or cfg["can"] or cfg["form"]):

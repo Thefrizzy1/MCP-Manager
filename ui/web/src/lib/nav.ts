@@ -1,14 +1,11 @@
 import {
-  LayoutDashboard,
   Clapperboard,
-  MessageSquare,
   Video,
   LayoutGrid,
   Boxes,
   ScrollText,
   ShieldCheck,
   Plug,
-  Radar,
   Satellite,
   FolderOpen,
   Settings,
@@ -38,7 +35,6 @@ export const NAV_GROUPS: NavGroup[] = [
     label: 'YouTube Studio',
     items: [
       { id: 'jobs', label: 'Videos', icon: Clapperboard },
-      { id: 'chat', label: 'Chat', icon: MessageSquare },
       { id: 'film', label: 'Film', icon: Video },
     ],
   },
@@ -50,9 +46,7 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     label: 'MCP connections',
     items: [
-      { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
       { id: 'connections', label: 'Connections', icon: Plug },
-      { id: 'discover', label: 'Discover', icon: Radar },
     ],
   },
   {

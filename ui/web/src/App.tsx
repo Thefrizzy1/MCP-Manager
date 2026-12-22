@@ -1,12 +1,9 @@
 import { useRoute } from '@/lib/router'
 import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { Shell } from '@/components/Shell'
-import { Dashboard } from '@/pages/Dashboard'
 import { Connections } from '@/pages/Connections'
-import { Discover } from '@/pages/Discover'
 import { Trends } from '@/pages/Trends'
 import { Jobs } from '@/pages/Jobs'
-import { Chat } from '@/pages/Chat'
 import { Film } from '@/pages/Film'
 import { Prompter } from '@/pages/Prompter'
 import { Roadmap } from '@/pages/Roadmap'
@@ -20,20 +17,14 @@ import { Placeholder } from '@/pages/Placeholder'
 
 function renderPage(route: string) {
   switch (route) {
-    case 'dashboard':
-      return <Dashboard />
     case 'connections':
       return <Connections />
-    case 'discover':
-      return <Discover />
     case 'trends':
       return <Trends />
     case 'overview':
       return <Overview />
     case 'jobs':
       return <Jobs />
-    case 'chat':
-      return <Chat />
     case 'film':
       return <Film />
     case 'models':
@@ -54,13 +45,10 @@ function renderPage(route: string) {
 }
 
 const TITLES: Record<string, string> = {
-  dashboard: 'The dashboard',
   connections: 'Connections',
-  discover: 'Discover',
   trends: 'Trends',
   overview: 'Overview',
   jobs: 'YouTube Studio',
-  chat: 'Chat',
   film: 'Film',
   models: 'Workflow Maker',
   permissions: 'Permissions',
@@ -70,8 +58,12 @@ const TITLES: Record<string, string> = {
   settings: 'Settings',
 }
 
+// Pages that are gone: an old bookmark lands on what replaced them.
+const MOVED: Record<string, string> = { chat: 'overview', dashboard: 'connections', discover: 'connections' }
+
 export function App() {
-  const route = useRoute()
+  const raw = useRoute()
+  const route = MOVED[raw] ?? raw
   // The teleprompter owns the whole screen: no sidebar, no banners.
   if (route === 'prompter')
     return (

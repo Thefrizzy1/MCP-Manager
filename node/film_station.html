@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Plutus</title>
+<style>
+:root{--bg:#f6f7f9;--surface:#fff;--border:#e6e8ec;--border-strong:#d4d7de;--accent:#3a5ce5;--fg:#fff;--ink:#1f2430;--ink-2:#5b6472;--ink-3:#6f7887;--ok:#2e9e5b;--warn:#e08a2e;--rec:#d63b3b;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#0c0d10;--surface:#16181d;--border:#262a31;--border-strong:#343943;--accent:#6e8bff;--fg:#0c0d10;--ink:#e6e8ec;--ink-2:#a0a6b0;--ink-3:#8a92a0;--ok:#3fb950;--warn:#d29922;--rec:#e04848;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 Inter,-apple-system,system-ui,sans-serif}
+main{padding:16px;display:grid;gap:14px;grid-template-columns:minmax(0,1fr) 320px;align-items:start}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:10px}
+.col{display:grid;gap:14px;min-width:0}
+#view{position:relative;aspect-ratio:16/9;background:#08090b;border-radius:10px;overflow:hidden;display:grid;place-content:center;justify-items:center;gap:12px;color:#a0a6b0;text-align:center}
+#view canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+#view button{background:#262a31;border-color:#343943;color:#e6e8ec;width:auto}
+.on #view{box-shadow:0 0 0 3px var(--rec)}
+#tally{position:absolute;top:12px;left:12px;background:var(--rec);color:#fff;border-radius:6px;padding:3px 10px;font-weight:600;font-variant-numeric:tabular-nums;z-index:1}
+#sound{width:100%;height:44px;display:block}
+.box{padding:14px;display:grid;gap:12px}
+label{display:grid;gap:4px;font-size:12px;color:var(--ink-2);min-width:0}
+select,button,input{font:inherit;color:inherit;background:var(--surface);border:1px solid var(--border-strong);border-radius:6px;min-height:34px;padding:0 10px;width:100%;min-width:0}
+button{cursor:pointer}button:hover{border-color:var(--ink-3)}button:active{transform:translateY(1px)}button:disabled{opacity:.5;cursor:default}
+.main{background:var(--accent);border-color:var(--accent);color:var(--fg);font-weight:600}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#go{min-height:64px;font-size:17px;font-weight:600;background:var(--rec);border-color:var(--rec);color:#fff;display:flex;align-items:center;justify-content:center;gap:10px;font-variant-numeric:tabular-nums}
+#go i{width:16px;height:16px;border-radius:50%;background:#fff}.on #go i{border-radius:3px}
+.row{display:flex;align-items:center;gap:8px;font-size:13px;min-width:0}.row span:last-of-type{overflow-wrap:anywhere}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ink-3);flex:none}
+.ok{background:var(--ok)}.warn{background:var(--warn)}.bad{background:var(--rec)}
+.grid{display:grid;grid-template-columns:repeat(var(--n,3),1fr);gap:6px}.grid button{padding:0 4px}
+#done{height:4px;border-radius:2px;background:var(--border);overflow:hidden}#done b{display:block;height:100%;width:0;background:var(--accent)}
+#notes{grid-column:1/-1;border-left:3px solid var(--warn);padding:10px 14px;border-radius:6px}
+.take{padding:10px 14px;border-top:1px solid var(--border);display:grid;grid-template-columns:120px minmax(0,1fr) 170px;gap:12px;align-items:center}
+.take:first-child{border:0}.take small{color:var(--ink-3);display:block;overflow-wrap:anywhere}.take .grid{grid-column:2/-1}
+.steps{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;font-size:11px;color:var(--ink-3);text-align:center}
+.steps i{display:block;height:6px;border-radius:3px;background:var(--border);margin-bottom:3px}
+.steps .d i{background:var(--ok)}.steps .n i{background:var(--accent)}.steps .n{color:var(--ink)}
+.empty{padding:16px;color:var(--ink-3);text-align:center}
+.drop{outline:2px dashed var(--accent);outline-offset:-4px}
+[hidden]{display:none!important}
+@media(max-width:760px){main{grid-template-columns:minmax(0,1fr);padding:10px;gap:10px}main>.col:last-of-type{order:-1}.take{grid-template-columns:minmax(0,1fr)}.take .grid{grid-column:auto}}
+</style></head><body><main>
+<div class="panel" id="notes" role="status" hidden></div>
+<div class="col">
+  <div id="view"><span id="tally" hidden></span><span id="noview"></span><button id="camshow" hidden></button><canvas id="cam" hidden aria-label="Camera picture"></canvas></div>
+  <canvas id="sound" role="img" aria-label="Microphone level"></canvas>
+  <section class="panel" id="takes"></section>
+</div>
+<div class="col">
+  <section class="panel box" id="here">
+    <div class="row"><span class="dot" id="pldot"></span><span id="pltext">Plutus…</span></div>
+    <div class="row"><span class="dot" id="dvdot"></span><span id="dvtext">DaVinci…</span></div>
+  </section>
+  <section class="panel box">
+    <button id="go"><i></i><span id="golabel">Record</span></button>
+    <label>Video<select id="video"></select></label>
+    <label>Microphone<select id="mic"></select></label>
+    <div class="row"><span class="dot" id="camdot"></span><span id="camtext"></span></div>
+    <div class="grid" id="steps" style="--n:2"></div>
+  </section>
+  <section class="panel box" id="prompter">
+    <div class="row"><span class="dot" id="prdot"></span><span id="prtext"></span></div>
+    <form id="signin" class="box" style="padding:0" hidden>
+      <label>Plutus name<input id="user" autocomplete="username"></label>
+      <label>Password<input id="word" type="password" autocomplete="current-password"></label>
+      <button class="main">Sign in</button>
+    </form>
+    <div id="prall" class="box" style="padding:0" hidden>
+      <label>Script<select id="script"></select></label>
+      <div class="grid" style="--n:2"><button class="main" id="send">To teleprompter</button><button id="pick">Upload…</button></div>
+      <input type="file" id="file" accept=".txt,.md,.markdown,.pdf,.docx" hidden>
+      <div id="done"><b></b></div>
+      <div class="grid"><button data-do="back">Replay</button><button data-do="toggle" id="play">Play</button><button data-do="next">Next</button></div>
+      <div class="grid" style="--n:4"><button data-do="slower">Slower</button><button data-do="faster">Faster</button><button data-do="smaller" aria-label="Smaller text">A−</button><button data-do="bigger" aria-label="Bigger text">A+</button></div>
+    </div>
+  </section>
+</div>
+</main><script>
+const KEY='__KEY__',$=id=>document.getElementById(id),head={'X-Film-Key':KEY}
+const ask=path=>fetch(path,{headers:head}).then(r=>r.json())
+const post=(what,body={via:'page'})=>fetch('/'+what,{method:'POST',headers:head,body:JSON.stringify(body)}).then(r=>r.json())
+let last={},problem='',drawn='',scriptsFor=null,stepsDrawn=''
+const STEPS=[['importing','Import'],['syncing','Sync'],['delivering','Save'],['transcribing','Words'],['done','Done']]
+const clock=s=>Math.floor(s/60)+':'+String(Math.floor(s)%60).padStart(2,'0')
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
+async function act(button,fn){
+  if(button)button.disabled=true
+  try{const r=await fn();problem=r?.error||''}catch{problem='The film station is not running.'}
+  if(button)button.disabled=false
+  tick()
+}
+function fill(sel,list,value,empty){
+  sel.replaceChildren(...(value&&list.includes(value)?[]:[new Option(empty,'')]),...list.map(x=>new Option(x,x)))
+  sel.value=list.includes(value)?value:''
+}
+async function choices(){const c=await ask('/choices');fill($('video'),c.videos,last.video,c.videos.length?'Choose a video…':'The share is not connected');fill($('mic'),c.mics,last.mic,'Choose a microphone…')}
+async function scripts(){
+  const s=await ask('/scripts'),sel=$('script'),was=sel.value,group=(name,rows)=>{const g=el('optgroup');g.label=name;g.append(...rows);return g}
+  sel.replaceChildren(...(s.files.length||s.uploads.length?[]:[new Option('Upload a script','')]),
+    ...(s.files.length?[group('In this video',s.files.map(f=>new Option(f,'file:'+f)))]:[]),
+    ...(s.uploads.length?[group('On Plutus',s.uploads.map(u=>new Option(u.name,'upload:'+u.id)))]:[]))
+  if([...sel.options].some(o=>o.value==was))sel.value=was
+}
+function take(t){
+  const row=el('div','take'),a=el('div'),b=el('div'),s=el('div','steps')
+  a.append(el('strong','',t.id.slice(5,10)+' '+t.id.slice(11,16).replace('-',':')),el('small','',t.seconds?clock(t.seconds):''))
+  b.append(el('div','',t.video),el('small','',t.note||(t.done.length?t.done.map(d=>d.file.split('/').slice(-2).join('/')).join(', '):t.state=='recording'?'Recording':t.state=='waiting'?'Waiting for the clip: download it in EOS Utility, or put the card in the reader':'Working…')))
+  const at=STEPS.findIndex(x=>x[0]==t.state)
+  STEPS.forEach(([,name],i)=>{const c=el('div',t.state=='done'||i<at?'d':i==at?'n':'');c.append(el('i'),document.createTextNode(i==at&&t.progress?t.progress+'%':name));s.append(c)})
+  row.append(a,b,s)
+  if(t.state=='waiting'){
+    const two=el('div','grid');two.style.setProperty('--n',2)
+    for(const [name,what] of [['Try again','retry'],['Voice only','sound-only']]){const x=el('button','',name);x.onclick=()=>act(x,()=>post(what,{id:t.id}));two.append(x)}
+    row.append(two)
+  }
+  return row
+}
+let running=false
+async function tick(){
+  if(running)return;running=true
+  try{
+    const s=last=await ask('/status'),c=s.camera,p=s.prompter
+    document.body.className=s.recording?'on':''
+    $('golabel').textContent=s.recording?'Stop  '+clock(s.seconds):'Record'
+    $('tally').hidden=!s.recording;$('tally').textContent='REC '+clock(s.seconds)
+    $('video').disabled=$('mic').disabled=s.recording
+    for(const k of ['video','mic'])if(s[k]&&$(k).value!=s[k]&&document.activeElement!=$(k)&&[...$(k).options].some(o=>o.value==s[k]))$(k).value=s[k]
+    const k={ready:['ok',(c.model||'Camera')+' ready'],blocked:['bad',c.why||c.model+' cannot record now'],'no live view':['warn',(c.model||'Camera')+' connected, live view is off'],'not allowed':['warn','Record button not allowed yet'],closed:c.feed?['ok','Camera connected (webcam service)']:c.cable?['warn','Camera on the cable. Open EOS Utility to start it from here']:['bad','Camera not connected']}[c.state]||['','Camera…']
+    if(s.rolling)k[0]='ok',k[1]='● Camera rolling';else if(s.recording&&s.steps.camera)k[0]='bad',k[1]='CAMERA NOT ROLLING: press record on it'
+    $('camdot').className='dot '+k[0];$('camtext').textContent=k[1]+(s.card?' · card in the reader':'')
+    const sk=JSON.stringify(s.steps)+s.recording;if(sk!=stepsDrawn){stepsDrawn=sk;$('steps').replaceChildren(...Object.entries({camera:'Camera with Record',fetch:'Fetch clip',sync:'Sync audio',words:'Transcript'}).map(([id,name])=>{const b=el('button','',(s.steps[id]?'✓ ':'✕ ')+name);b.style.opacity=s.steps[id]?1:.55;b.disabled=s.recording;b.onclick=()=>act(b,()=>post('step',{name:id,on:!s.steps[id]}));return b}))}
+    const need=c.picture=='on'?null:c.feed?['Waiting for the picture','Show the camera']:c.state=='closed'?[c.cable?'The camera is on the cable':'Turn the camera on and plug it in','Open EOS Utility']:c.state=='not allowed'?['Film Station may not press Canon’s record button yet','Allow Accessibility']:c.picture=='not allowed'?['Film Station may not show Canon’s picture yet','Allow Screen Recording']:c.picture=='on'?null:c.state=='no live view'?['The camera is connected',c.model?'Show the camera':'Show EOS Utility']:['Waiting for the picture','Show EOS Utility']
+    $('noview').textContent=need?need[0]:'';$('camshow').hidden=!need;$('camshow').textContent=need?need[1]:'';$('cam').hidden=c.picture!='on'
+    const q={ready:['ok',p.title||'Teleprompter ready'],closed:['warn','Open the teleprompter on the tablet'],'sign in':['warn','Sign in to use the teleprompter'],away:['bad','Plutus does not answer'],'not set':['','No teleprompter set']}[p.state]||['','Teleprompter…']
+    $('prdot').className='dot '+q[0];$('prtext').textContent=q[1]+(p.state=='ready'&&p.part?' · '+p.part:'')
+    $('signin').hidden=p.state!='sign in';$('prall').hidden=!['ready','closed'].includes(p.state)
+    $('play').textContent=p.playing?'Pause':'Play';$('done').firstChild.style.width=(p.percent||0)+'%'
+    const want=s.video+'|'+p.state;if(want!=scriptsFor){scriptsFor=want;scripts()}
+    $('pldot').className='dot '+({on:'ok',away:'bad'}[s.plutus]||'');$('pltext').textContent={on:'Connected to Plutus',away:'Plutus does not answer',off:'Sign in below to link this Mac to Plutus'}[s.plutus]||'Plutus…'
+    const notes=[...new Set([...s.notes,problem].filter(Boolean))];$('notes').hidden=!notes.length;$('notes').textContent=notes.join(' ')
+    const now=JSON.stringify(s.takes);if(now!=drawn){drawn=now;$('takes').replaceChildren(...(s.takes.length?s.takes.map(take):[el('div','empty','No takes yet.')]))}
+  }catch{$('notes').hidden=false;$('notes').textContent='The film station is not running.'}
+  running=false
+}
+$('go').onclick=()=>act($('go'),()=>post('toggle'))
+$('video').onchange=e=>act(null,()=>post('choose',{video:e.target.value}));$('mic').onchange=e=>act(null,()=>post('choose',{mic:e.target.value}))
+$('camshow').onclick=()=>act($('camshow'),()=>post('camera'))
+document.querySelectorAll('[data-do]').forEach(b=>b.onclick=()=>act(null,()=>post('prompter-'+b.dataset.do)))
+$('send').onclick=()=>act($('send'),()=>post('script',{source:$('script').value}))
+const upload=f=>f&&act($('pick'),async()=>{const r=await fetch('/upload?name='+encodeURIComponent(f.name),{method:'POST',headers:head,body:f}).then(r=>r.json());scriptsFor=null;return r})
+$('pick').onclick=()=>$('file').click();$('file').onchange=e=>{upload(e.target.files[0]);e.target.value=''}
+const box=$('prompter');box.ondragover=e=>{e.preventDefault();box.classList.add('drop')};box.ondragleave=()=>box.classList.remove('drop')
+document.ondragover=e=>e.preventDefault();document.ondrop=e=>{e.preventDefault();box.classList.remove('drop');if(box.contains(e.target)&&!$('prall').hidden)upload(e.dataTransfer.files[0])}
+$('signin').onsubmit=e=>{e.preventDefault();const b=e.submitter;act(b,async()=>{const r=await post('sign-in',{user:$('user').value,password:$('word').value});$('word').value='';return r})}
+
+// Sound meter: jumps up at once, falls like a studio meter, and holds the highest peak.
+const M={loud:-120,peak:-120,bar:-60,tip:-60,hold:-60,held:0,at:0}
+new EventSource('/levels?key='+KEY).onmessage=e=>{const [l,p]=e.data.split(' ').map(Number);M.loud=l;M.peak=Math.max(p,M.fresh?M.peak:-120);M.fresh=true}
+const ZONES=[[-60,-20,'#2e9e5b','#3fbf68'],[-20,-9,'#b98a16','#f0b429'],[-9,0,'#b03030','#ff4d4d']]
+function draw(now){
+  const c=$('sound'),r=devicePixelRatio,w=c.clientWidth,h=c.clientHeight,dt=Math.min(.1,(now-M.at)/1000);M.at=now
+  if(c.width!=w*r||c.height!=h*r){c.width=w*r;c.height=h*r}
+  M.bar=Math.max(M.loud,M.bar-40*dt,-60);M.tip=Math.max(M.peak,M.tip-40*dt,-60);M.fresh=false
+  if(M.tip>=M.hold||now-M.held>1500){M.hold=M.tip;M.held=now}
+  const g=c.getContext('2d'),x=d=>(Math.min(0,Math.max(-60,d))+60)/60*w;g.setTransform(r,0,0,r,0,0);g.clearRect(0,0,w,h)
+  for(const [a,b,dim,lit] of ZONES){
+    g.globalAlpha=.22;g.fillStyle=dim;g.fillRect(x(a),0,x(b)-x(a),24)
+    g.globalAlpha=.55;g.fillStyle=lit;if(M.tip>a)g.fillRect(x(a),0,x(Math.min(b,M.tip))-x(a),24)
+    g.globalAlpha=1;if(M.bar>a)g.fillRect(x(a),0,x(Math.min(b,M.bar))-x(a),24)
+  }
+  g.fillStyle=getComputedStyle(document.body).color;if(M.hold>-60)g.fillRect(Math.min(w-3,x(M.hold)),0,3,24)
+  g.globalAlpha=.65;g.font='11px -apple-system,sans-serif'
+  for(let d=-60;d<=0;d+=10){g.textAlign=d==-60?'left':d==0?'right':'center';g.fillText(d,x(d),39)}
+  g.globalAlpha=1;requestAnimationFrame(draw)
+}
+requestAnimationFrame(draw)
+
+let seen=0
+async function picture(){
+  let wait=700
+  if(!document.hidden)try{
+    const r=await fetch('/camera.jpg?after='+seen,{headers:head})
+    if(r.ok){const n=+r.headers.get('X-Number'),b=await r.blob();if(n!=seen){const i=await createImageBitmap(b),c=$('cam');seen=n;if(c.width!=i.width||c.height!=i.height){c.width=i.width;c.height=i.height}c.getContext('2d').drawImage(i,0,0);i.close()}wait=0}
+  }catch{}
+  setTimeout(picture,wait)
+}
+async function node(){
+  try{
+    const n=await ask('/node'),r=n.resolve||{}
+    if(n.server)window.DASHBOARD=n.server.replace(/:\d+\/mcp.*$/,':8766/app')
+    $('dvdot').className='dot '+(!n.node||!r.installed?'':r.ready?'ok':r.running?'warn':'')
+    $('dvtext').textContent=!n.node?'No node settings on this Mac':!r.installed?'No DaVinci Resolve here':r.ready?'DaVinci ready for the editor':r.running?'DaVinci is open, the bridge is off (Workspace › Scripts › resolve_bridge)':'DaVinci is closed'
+    if(n.node&&r.installed&&!r.claude&&r.why)$('dvtext').textContent+=' · '+r.why
+  }catch{}
+}
+node();setInterval(node,5000)
+tick().then(choices);setInterval(tick,500);window.addEventListener('focus',choices);picture()
+</script></body></html>

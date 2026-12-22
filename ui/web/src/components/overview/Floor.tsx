@@ -1,7 +1,7 @@
 /** The studio floor: machines along the top with their resources, a work mat under each
  *  where busy agents stand, and a lounge at the bottom where idle agents wait.
  *  Robots are one flat list keyed by agent id, so the same element walks between spots. */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { PixelLaptop, PixelNas, PixelRobot, PixelServer, PixelTower, WORKER_RAMP } from '@/components/PixelArt'
 import { ActivityBadge, ActivityIcon, ServiceMark, SERVICE_NAME, activityOf } from './activity'
 import { ago } from '@/lib/format'
@@ -59,6 +59,9 @@ function meters(s: Specs, live: boolean): Meter[] {
   return out
 }
 
+/** Can the editor be dropped here? Only where DaVinci Resolve is installed. */
+export const canEdit = (m: Machine) => !!m.resolve?.installed
+
 function MachineBlock({ m, cx, working, onOpen }: { m: Machine; cx: number; working: boolean; onOpen: () => void }) {
   const s = m.specs ?? {}
   const line = !m.online
@@ -115,7 +118,7 @@ function MachineBlock({ m, cx, working, onOpen }: { m: Machine; cx: number; work
 }
 
 /** One agent. It keeps its place in the DOM, so a new x/y makes it walk there. */
-function Robot({ w, x, y, activity, status, onOpen }: { w: Worker; x: number; y: number; activity: Activity | null; status: string; onOpen: () => void }) {
+function Robot({ w, x, y, activity, status, onOpen, onGrab, lifted }: { w: Worker; x: number; y: number; activity: Activity | null; status: string; onOpen: () => void; onGrab?: (e: React.PointerEvent) => void; lifted?: boolean }) {
   // Remember where we were told to stand; a new spot starts a walk of a fitting length.
   const [pos, setPos] = useState({ x, y, dur: 0, left: false, n: 0 })
   if (pos.x !== x || pos.y !== y) {
@@ -139,9 +142,10 @@ function Robot({ w, x, y, activity, status, onOpen }: { w: Worker; x: number; y:
       role="button"
       tabIndex={0}
       aria-label={`${w.label}, ${status}`}
-      className={`bot-move cursor-pointer${walking ? ' walking' : ''}`}
-      style={{ transform: `translate(${x}px, ${y}px)`, ['--walk' as string]: `${pos.dur}s` }}
+      className={`bot-move ${onGrab ? 'cursor-grab' : 'cursor-pointer'}${walking ? ' walking' : ''}`}
+      style={{ transform: `translate(${x}px, ${y}px)`, ['--walk' as string]: `${pos.dur}s`, opacity: lifted ? 0.25 : 1, touchAction: onGrab ? 'none' : undefined }}
       onClick={onOpen}
+      onPointerDown={onGrab}
       onKeyDown={(e) => e.key === 'Enter' && onOpen()}
     >
       <rect x={-42} y={-6} width={84} height={104} rx={8} fill="transparent" />
@@ -203,8 +207,19 @@ function Cooler({ x, y }: { x: number; y: number }) {
   )
 }
 
-export function Floor({ data, onMachine, onWorker }: { data: Data; onMachine: (id: string) => void; onWorker: (id: string) => void }) {
+export function Floor({ data, onMachine, onWorker, onDropEditor }: { data: Data; onMachine: (id: string) => void; onWorker: (id: string) => void; onDropEditor?: (m: Machine | null) => void }) {
   const { machines, workers } = data
+  // Carrying the editor: where the pointer is on the floor, once it has moved far enough to be a drag.
+  const svg = useRef<SVGSVGElement>(null)
+  const grab = useRef<{ sx: number; sy: number } | null>(null)
+  const dragged = useRef(false)
+  const [carry, setCarry] = useState<{ x: number; y: number } | null>(null)
+  const toFloor = (e: { clientX: number; clientY: number }) => {
+    const m = svg.current?.getScreenCTM()
+    if (!m) return { x: 0, y: 0 }
+    const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(m.inverse())
+    return { x: p.x, y: p.y }
+  }
   const ids = new Set(machines.map((m) => m.id))
   // A busy agent stands at the machine it is working on (else its home); an idle one waits in the lounge.
   const deskOf = (w: Worker) => (!w.busy ? undefined : ids.has(w.at) ? w.at : ids.has(w.home) ? w.home : machines[0]?.id)
@@ -237,6 +252,18 @@ export function Floor({ data, onMachine, onWorker }: { data: Data; onMachine: (i
     const inRow = Math.min(perDesk, teams[mi].length - row * perDesk)
     return { x: mi * colW + colW / 2 + ((k % perDesk) - (inRow - 1) / 2) * SEAT, y: matTop + 46 + row * WORK_ROW }
   }
+  const over = carry && carry.y < loungeTop ? machines[Math.max(0, Math.min(machines.length - 1, Math.floor(carry.x / colW)))] : null
+  const move = (e: React.PointerEvent) => {
+    if (!grab.current) return
+    if (!carry && Math.hypot(e.clientX - grab.current.sx, e.clientY - grab.current.sy) < 6) return
+    dragged.current = true
+    setCarry(toFloor(e))
+  }
+  const drop = () => {
+    if (carry) onDropEditor?.(over)
+    grab.current = null
+    setCarry(null)
+  }
   const acts = workers.map(activityOf)
   const status = (w: Worker, a: Activity | null) =>
     !w.enabled ? 'switched off' : a ? clip(a.label, 28) : w.busy ? 'working' : w.queued ? `${w.queued} waiting` : w.schedule ? `next ${w.schedule}` : 'on call'
@@ -245,7 +272,7 @@ export function Floor({ data, onMachine, onWorker }: { data: Data; onMachine: (i
   return (
     <div className="w-full">
       <div className="overflow-x-auto">
-        <svg viewBox={`0 0 ${width} ${height}`} width="100%" style={{ minWidth: Math.min(width, 680), maxWidth: width * 1.3, margin: '0 auto', display: 'block' }} role="group" aria-label="Machines and the agents working at them">
+        <svg viewBox={`0 0 ${width} ${height}`} width="100%" style={{ minWidth: Math.min(width, 680), maxWidth: width * 1.3, margin: '0 auto', display: 'block' }} role="group" aria-label="Machines and the agents working at them" ref={svg} onPointerMove={move} onPointerUp={drop} onPointerCancel={drop} onPointerLeave={() => carry && drop()}>
           <defs>
             <clipPath id="bot-upper">
               <rect x={-40} y={-20} width={90} height={70} />
@@ -264,11 +291,27 @@ export function Floor({ data, onMachine, onWorker }: { data: Data; onMachine: (i
                 <MachineBlock m={m} cx={cx} working={m.online && (!!m.doing || teams[i].length > 0)} onOpen={() => onMachine(m.id)} />
                 <rect x={cx - mw / 2} y={matTop} width={mw} height={matH} rx={10} style={{ fill: 'var(--surface-2)', stroke: teams[i].length ? 'var(--border-strong)' : 'var(--border)' }} strokeWidth={1} />
                 <rect x={cx - 1} y={MACH_H - 4} width={2} height={8} style={{ fill: 'var(--border-strong)' }} />
-                {teams[i].length === 0 && (
+                {teams[i].length === 0 && !carry && (
                   <text x={cx} y={matTop + matH / 2 + 4} textAnchor="middle" style={{ fill: 'var(--ink-3)', fontSize: 11 }}>
                     {m.online ? 'nobody working here' : 'switched off'}
                   </text>
                 )}
+                {carry &&
+                  (canEdit(m) ? (
+                    <g pointerEvents="none">
+                      <rect x={cx - colW / 2 + 8} y={4} width={colW - 16} height={matTop + matH - 2} rx={12} fill={over === m ? 'var(--accent)' : 'none'} fillOpacity={0.1} stroke="var(--accent)" strokeWidth={over === m ? 2.5 : 1.5} strokeDasharray="7 5" />
+                      <text x={cx} y={matTop + matH / 2 + 4} textAnchor="middle" style={{ fill: 'var(--accent)', fontSize: 12, fontWeight: 600 }}>
+                        {over === m ? 'let go to edit here' : !m.online ? 'DaVinci · off right now' : m.resolve?.ready ? 'DaVinci ready' : 'DaVinci · bridge off'}
+                      </text>
+                    </g>
+                  ) : (
+                    <g pointerEvents="none">
+                      <rect x={cx - colW / 2 + 2} y={0} width={colW - 4} height={matTop + matH + 4} rx={12} fill="#000" opacity={0.62} />
+                      <text x={cx} y={matTop + matH / 2 + 4} textAnchor="middle" style={{ fill: '#fff', fontSize: 12, fontWeight: 600 }}>
+                        no DaVinci
+                      </text>
+                    </g>
+                  ))}
               </g>
             )
           })}
@@ -286,8 +329,33 @@ export function Floor({ data, onMachine, onWorker }: { data: Data; onMachine: (i
 
           {workers.map((w, i) => {
             const p = spot(w, i)
-            return <Robot key={w.id} w={w} x={p.x} y={p.y} activity={acts[i]} status={status(w, acts[i])} onOpen={() => onWorker(w.id)} />
+            const mine = w.id === 'editor' && !!onDropEditor
+            return (
+              <Robot
+                key={w.id}
+                w={w}
+                x={p.x}
+                y={p.y}
+                activity={acts[i]}
+                status={mine && !w.busy ? 'drag me to a computer' : status(w, acts[i])}
+                lifted={mine && !!carry}
+                onOpen={() => {
+                  // Letting go after a drag also fires a click: that one must not open the drawer.
+                  if (dragged.current) dragged.current = false
+                  else onWorker(w.id)
+                }}
+                onGrab={mine ? (e) => { dragged.current = false; grab.current = { sx: e.clientX, sy: e.clientY } } : undefined}
+              />
+            )
           })}
+          {carry && (
+            <g pointerEvents="none" transform={`translate(${carry.x}, ${carry.y - 30})`}>
+              <ellipse cx={-3} cy={64} rx={26} ry={4} fill="#000" opacity={0.2} />
+              <g className="px-bob">
+                <PixelRobot kind="editor" x={-30} y={0} px={5} active busy={false} />
+              </g>
+            </g>
+          )}
         </svg>
       </div>
 
