@@ -17,8 +17,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
-import subprocess
 import threading
 import time
 from datetime import date, datetime
@@ -433,22 +431,56 @@ def _lengths_path(root: Path) -> Path:
     return Path(root) / "data" / "jobs_lengths.json"
 
 
+def movie_seconds(path: Path) -> float:
+    """How long an MP4 or MOV is, read from the file's own header (the ``mvhd`` box inside ``moov``).
+    Nothing needs to be installed for it, and only a few small reads are made, also over a network
+    share. 0.0 when the file is not such a movie or is cut off."""
+    import struct
+    try:
+        with open(path, "rb") as fh:
+            end = os.fstat(fh.fileno()).st_size
+
+            def boxes(start: int, stop: int):
+                pos = start
+                while pos + 8 <= stop:
+                    fh.seek(pos)
+                    head = fh.read(16)
+                    if len(head) < 8:
+                        return
+                    size, kind = struct.unpack(">I4s", head[:8])
+                    body = pos + 8
+                    if size == 1 and len(head) == 16:           # a 64-bit size follows
+                        size, body = struct.unpack(">Q", head[8:16])[0], pos + 16
+                    elif size == 0:                             # runs to the end of the file
+                        size = stop - pos
+                    if size < 8:
+                        return
+                    yield kind, body, min(pos + size, stop)
+                    pos += size
+
+            for kind, body, stop in boxes(0, end):
+                if kind != b"moov":
+                    continue
+                for inner, at, _stop in boxes(body, stop):
+                    if inner == b"mvhd":
+                        fh.seek(at)
+                        raw = fh.read(32)
+                        if raw[:1] == b"\x01":
+                            scale, length = struct.unpack(">IQ", raw[20:32])
+                        else:
+                            scale, length = struct.unpack(">II", raw[12:20])
+                        return length / scale if scale else 0.0
+    except (OSError, struct.error):
+        pass
+    return 0.0
+
+
 def export_lengths(folder: Path, cache: dict, probe=None) -> list[float]:
     """Seconds of each video in a folder that could be its export: the big video files at the top
     of the folder and in ``upload``, camera clips and station takes left out. A video's length is
     the one thing a working title cannot get wrong, so it finds the upload when the names differ.
     ``cache`` maps "path|size|mtime" to seconds, so a file is measured once."""
-    if probe is None:
-        if not shutil.which("ffprobe"):
-            return []
-
-        def probe(path: Path) -> float:
-            try:
-                out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
-                                     capture_output=True, text=True, timeout=30).stdout
-                return float(out.strip() or 0)
-            except (OSError, ValueError, subprocess.TimeoutExpired):
-                return 0.0
+    probe = probe or movie_seconds
     found: list[tuple[int, Path, str]] = []
     for d in (folder, folder / "upload"):
         try:

@@ -321,3 +321,20 @@ def test_the_menu_helper_only_takes_shortcuts_it_understands():
         ui.menu_click(["File"])
     names = [t["name"] for t in ui.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]]
     assert names == ["menu_list", "menu_click", "key"]
+
+
+def test_a_movies_length_is_read_from_its_own_header(tmp_path):
+    import struct
+
+    def box(kind, body):
+        return struct.pack(">I4s", 8 + len(body), kind) + body
+    mvhd0 = box(b"mvhd", bytes(4) + bytes(8) + struct.pack(">II", 600, 600 * 754) + bytes(80))
+    f = tmp_path / "a.mp4"                      # the usual order from a camera: the picture first, the index last
+    f.write_bytes(box(b"ftyp", b"isom") + box(b"mdat", bytes(5000)) + box(b"moov", box(b"udta", b"x") + mvhd0))
+    assert jobs.movie_seconds(f) == 754.0
+    mvhd1 = box(b"mvhd", b"\x01" + bytes(3) + bytes(16) + struct.pack(">IQ", 1000, 12500) + bytes(80))
+    g = tmp_path / "b.mov"
+    g.write_bytes(box(b"moov", mvhd1) + box(b"mdat", bytes(10)))
+    assert jobs.movie_seconds(g) == 12.5
+    (tmp_path / "c.mp4").write_bytes(b"not a movie at all")
+    assert jobs.movie_seconds(tmp_path / "c.mp4") == 0.0 and jobs.movie_seconds(tmp_path / "missing.mp4") == 0.0
