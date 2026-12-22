@@ -36,6 +36,8 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [
       { id: 'jobs', label: 'Videos', icon: Clapperboard },
       { id: 'film', label: 'Film', icon: Video },
+      // What is heating up in the niche. For looking, not a production line.
+      { id: 'trends', label: 'Trend Radar', icon: Satellite },
     ],
   },
   {
@@ -56,8 +58,6 @@ export const NAV_GROUPS: NavGroup[] = [
       { id: 'files', label: 'Files', icon: FolderOpen },
       // Transcripts of scheduled runs (Idea Studio, nightly jobs).
       { id: 'agents', label: 'Runs', icon: ScrollText },
-      // The full radar: signals, scoring, Idea Studio. Models is the short view.
-      { id: 'trends', label: 'Trend Radar', icon: Satellite },
       // What is built and what is still to build.
       { id: 'roadmap', label: 'Roadmap', icon: ListChecks },
     ],

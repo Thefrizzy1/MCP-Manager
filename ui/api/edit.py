@@ -125,13 +125,24 @@ async def api_edit_done():
 
 class FolderBody(BaseModel):
     title: str = Field(..., min_length=2, max_length=70)
+    numbered: bool = False              # true = if the name is taken today, add a number
 
 
 @router.post("/api/v1/film/folder")
 async def api_film_folder(body: FolderBody):
     """A new video folder in the open jobs, named with today's date. Nothing else is started."""
+    # "New video" can be made several times a day: the second one gets a number.
+    for n in ("", *(f" {k}" for k in range(2, 10))):
+        try:
+            return {"job": await asyncio.to_thread(jobs.create_job, body.title + n)}
+        except FileExistsError as e:
+            last = e
+            if not body.numbered:
+                break
+        except (ValueError, PermissionError) as e:
+            raise HTTPException(400, str(e))
     try:
-        return {"job": await asyncio.to_thread(jobs.create_job, body.title)}
+        raise last
     except FileExistsError as e:
         raise HTTPException(409, str(e))
     except (ValueError, PermissionError) as e:

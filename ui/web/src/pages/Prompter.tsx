@@ -26,9 +26,10 @@ const PREFS: Prefs = { size: 84, speed: 140, mark: 0.33, mirror: false, flip: fa
 
 function loadPrefs(): Prefs {
   try {
-    const p = { ...PREFS, ...JSON.parse(localStorage.getItem('prompter-prefs') ?? '{}') }
-    // Before, speed was lines per minute (4 to 90). Now it is words per minute.
-    if (p.speed < 60) p.speed = clamp(Math.round(p.speed * 6.5), 60, 260)
+    const saved = JSON.parse(localStorage.getItem('prompter-prefs') ?? '{}')
+    const p = { ...PREFS, ...saved }
+    // Before, speed was lines per minute (4 to 90) and there was no mark. Now it is words per minute.
+    if (saved.speed !== undefined && saved.mark === undefined) p.speed = clamp(Math.round(saved.speed * 6.5), 60, 260)
     return p
   } catch {
     return PREFS

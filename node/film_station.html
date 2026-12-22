@@ -35,6 +35,11 @@ button{cursor:pointer}button:hover{border-color:var(--ink-3)}button:active{trans
 .steps i{display:block;height:6px;border-radius:3px;background:var(--border);margin-bottom:3px}
 .steps .d i{background:var(--ok)}.steps .n i{background:var(--accent)}.steps .n{color:var(--ink)}
 .empty{padding:16px;color:var(--ink-3);text-align:center}
+label.check{display:flex;grid-template-columns:none;align-items:center;gap:8px;font-size:13px;color:var(--ink);cursor:pointer}
+label.check input{width:16px;min-height:16px;height:16px;padding:0;accent-color:var(--accent)}
+#go:disabled{background:var(--border-strong);border-color:var(--border-strong);color:var(--ink-3);opacity:1}
+.bar{height:8px;border-radius:4px;background:var(--border);overflow:hidden;grid-column:1/-1}.bar b{display:block;height:100%;background:var(--accent);transition:width .4s}
+.doing{grid-column:1/-1;font-size:12px;color:var(--ink-2)}
 .drop{outline:2px dashed var(--accent);outline-offset:-4px}
 [hidden]{display:none!important}
 @media(max-width:760px){main{grid-template-columns:minmax(0,1fr);padding:10px;gap:10px}main>.col:last-of-type{order:-1}.take{grid-template-columns:minmax(0,1fr)}.take .grid{grid-column:auto}}
@@ -52,10 +57,11 @@ button{cursor:pointer}button:hover{border-color:var(--ink-3)}button:active{trans
   </section>
   <section class="panel box">
     <button id="go"><i></i><span id="golabel">Record</span></button>
+    <div class="row" id="why" hidden style="color:var(--warn)"></div>
     <label>Video<select id="video"></select></label>
     <label>Microphone<select id="mic"></select></label>
     <div class="row"><span class="dot" id="camdot"></span><span id="camtext"></span></div>
-    <div class="grid" id="steps" style="--n:2"></div>
+    <div id="steps" style="display:grid;gap:6px"></div>
   </section>
   <section class="panel box" id="prompter">
     <div class="row"><span class="dot" id="prdot"></span><span id="prtext"></span></div>
@@ -103,13 +109,18 @@ async function scripts(){
 function take(t){
   const row=el('div','take'),a=el('div'),b=el('div'),s=el('div','steps')
   a.append(el('strong','',t.id.slice(5,10)+' '+t.id.slice(11,16).replace('-',':')),el('small','',t.seconds?clock(t.seconds):''))
-  b.append(el('div','',t.video),el('small','',t.note||(t.done.length?t.done.map(d=>d.file.split('/').slice(-2).join('/')).join(', '):t.state=='recording'?'Recording':t.state=='waiting'?'Waiting for the clip: download it in EOS Utility, or put the card in the reader':'Working…')))
+  b.append(el('div','',t.video),el('small','',t.note||(t.done.length?t.done.map(d=>d.file.split('/').slice(-2).join('/')).join(', '):t.state=='recording'?'Recording':t.state=='waiting'?'Ready to export: Export this take fetches the clip, syncs it and puts it on the NAS':'Working…')))
   const at=STEPS.findIndex(x=>x[0]==t.state)
   STEPS.forEach(([,name],i)=>{const c=el('div',t.state=='done'||i<at?'d':i==at?'n':'');c.append(el('i'),document.createTextNode(i==at&&t.progress?t.progress+'%':name));s.append(c)})
   row.append(a,b,s)
+  if(at>=0&&t.state!='done'){
+    const DO={importing:'Copying the clip from the camera',syncing:'Lining the microphone up with the picture',delivering:'Putting it in the folder on the NAS',transcribing:'Writing the transcript'}
+    const bar=el('div','bar'),fill=el('b');fill.style.width=Math.round((at+(t.progress||0)/100)/(STEPS.length-1)*100)+'%';bar.append(fill)
+    row.append(bar,el('div','doing',(DO[t.state]||'Working')+(t.progress?' · '+t.progress+'%':'')+' (step '+(at+1)+' of '+(STEPS.length-1)+')'))
+  }
   if(t.state=='waiting'){
     const two=el('div','grid');two.style.setProperty('--n',2)
-    for(const [name,what] of [['Try again','retry'],['Voice only','sound-only']]){const x=el('button','',name);x.onclick=()=>act(x,()=>post(what,{id:t.id}));two.append(x)}
+    for(const [name,what] of [['Export this take','retry'],['Voice only','sound-only']]){const x=el('button','',name);x.onclick=()=>act(x,()=>post(what,{id:t.id}));two.append(x)}
     row.append(two)
   }
   return row
@@ -121,13 +132,15 @@ async function tick(){
     const s=last=await ask('/status'),c=s.camera,p=s.prompter
     document.body.className=s.recording?'on':''
     $('golabel').textContent=s.recording?'Stop  '+clock(s.seconds):'Record'
+    $('go').disabled=!s.recording&&!!s.blocked;$('go').title=s.blocked||''
+    $('why').hidden=s.recording||!s.blocked;$('why').textContent=s.blocked||''
     $('tally').hidden=!s.recording;$('tally').textContent='REC '+clock(s.seconds)
     $('video').disabled=$('mic').disabled=s.recording
     for(const k of ['video','mic'])if(s[k]&&$(k).value!=s[k]&&document.activeElement!=$(k)&&[...$(k).options].some(o=>o.value==s[k]))$(k).value=s[k]
     const k={ready:['ok',(c.model||'Camera')+' ready'],blocked:['bad',c.why||c.model+' cannot record now'],'no live view':['warn',(c.model||'Camera')+' connected, live view is off'],'not allowed':['warn','Record button not allowed yet'],closed:c.feed?['ok','Camera connected (webcam service)']:c.cable?['warn','Camera on the cable. Open EOS Utility to start it from here']:['bad','Camera not connected']}[c.state]||['','Camera…']
     if(s.rolling)k[0]='ok',k[1]='● Camera rolling';else if(s.recording&&s.steps.camera)k[0]='bad',k[1]='CAMERA NOT ROLLING: press record on it'
     $('camdot').className='dot '+k[0];$('camtext').textContent=k[1]+(s.card?' · card in the reader':'')
-    const sk=JSON.stringify(s.steps)+s.recording;if(sk!=stepsDrawn){stepsDrawn=sk;$('steps').replaceChildren(...Object.entries({camera:'Camera with Record',fetch:'Fetch clip',sync:'Sync audio',words:'Transcript'}).map(([id,name])=>{const b=el('button','',(s.steps[id]?'✓ ':'✕ ')+name);b.style.opacity=s.steps[id]?1:.55;b.disabled=s.recording;b.onclick=()=>act(b,()=>post('step',{name:id,on:!s.steps[id]}));return b}))}
+    const sk=JSON.stringify(s.steps)+s.recording;if(sk!=stepsDrawn){stepsDrawn=sk;$('steps').replaceChildren(...Object.entries({camera:'Start the camera with Record',fetch:'Fetch the clip from the camera',sync:'Sync the microphone to the clip',words:'Write a transcript'}).map(([id,name])=>{const l=el('label','check'),c=el('input');c.type='checkbox';c.checked=s.steps[id];c.disabled=s.recording;c.onchange=()=>act(null,()=>post('step',{name:id,on:c.checked}));l.append(c,document.createTextNode(name));return l}))}
     const need=c.picture=='on'?null:c.feed?['Waiting for the picture','Show the camera']:c.state=='closed'?[c.cable?'The camera is on the cable':'Turn the camera on and plug it in','Open EOS Utility']:c.state=='not allowed'?['Film Station may not press Canon’s record button yet','Allow Accessibility']:c.picture=='not allowed'?['Film Station may not show Canon’s picture yet','Allow Screen Recording']:c.picture=='on'?null:c.state=='no live view'?['The camera is connected',c.model?'Show the camera':'Show EOS Utility']:['Waiting for the picture','Show EOS Utility']
     $('noview').textContent=need?need[0]:'';$('camshow').hidden=!need;$('camshow').textContent=need?need[1]:'';$('cam').hidden=c.picture!='on'
     const q={ready:['ok',p.title||'Teleprompter ready'],closed:['warn','Open the teleprompter on the tablet'],'sign in':['warn','Sign in to use the teleprompter'],away:['bad','Plutus does not answer'],'not set':['','No teleprompter set']}[p.state]||['','Teleprompter…']

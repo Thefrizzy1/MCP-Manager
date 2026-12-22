@@ -41,7 +41,8 @@ def register_studio_tools(mcp: FastMCP, *, allow: "set[str] | None" = None):
         off = {w["id"] for w in fleet.workers(_ROOT) if not w["enabled"]}
         task = studio.next_task(_ROOT, [a for a in agents if a not in off], params.machine)
         if task:
-            task["thread"] = studio.thread(_ROOT, task["job"], limit=14) if task["kind"] == "chat" else []
+            talk = task["kind"] == "chat" or task["kind"].startswith("desk_")
+            task["thread"] = studio.thread(_ROOT, studio.task_thread(task["kind"], task["job"]), limit=14) if talk else []
         return json.dumps(task)
 
     class FinishInput(BaseModel):
@@ -61,7 +62,7 @@ def register_studio_tools(mcp: FastMCP, *, allow: "set[str] | None" = None):
             return f"Error: {e}"
         if params.say and params.status != "queued" and (params.result or params.reason):
             text = params.result if params.status == "done" else f"{params.status.replace('_', ' ')}: {params.reason or params.result}"
-            studio.post(_ROOT, t["job"], "agent", text, t["agent"], t["id"])
+            studio.post(_ROOT, studio.task_thread(t["kind"], t["job"]), "agent", text, t["agent"], t["id"])
         jobs._cache["ts"] = 0.0
         return f"✓ task {t['id']} is {t['status']}"
 
@@ -76,7 +77,11 @@ def register_studio_tools(mcp: FastMCP, *, allow: "set[str] | None" = None):
 
     @mcp.tool(name="studio_delegate", annotations={"readOnlyHint": False, "destructiveHint": False})
     async def studio_delegate(params: DelegateInput) -> str:
-        """Channel Manager: hand work to the agent that does it, or record a step as not required.
+        """Hand work to the agent that does it (this is how a request reaches the right one), or record a step as not required.
+
+        Kinds and who gets them: research → Researcher, script → Writer, thumbnail → Thumbnail Maker,
+        edit_plan → Senior Editor, motion → Motion Graphics Artist, shorts → Shorts Editor,
+        upload_pack → Publisher. Put everything they need into the instruction: they do not see your chat.
 
         One open task per kind and video: asking twice returns the existing one.
         A step marked not required shows crossed out and does not hold the video up.
@@ -91,7 +96,32 @@ def register_studio_tools(mcp: FastMCP, *, allow: "set[str] | None" = None):
         except ValueError as e:
             return f"Error: {e}"
         jobs._cache["ts"] = 0.0
+        if t["status"] == "queued" and not params.not_required:
+            # The hand-off shows where the owner follows this video, so nothing is passed on out of sight.
+            studio.post(_ROOT, params.job, "system", f"Handed to the {t['agent']}: {t['kind'].replace('_', ' ')}", task_id=t["id"])
         return f"✓ task {t['id']}: {t['kind']} for {t['agent']} is {t['status']}"
+
+    class NewVideoInput(BaseModel):
+        model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+        title: str = Field(..., description="Working title, a few words (becomes the folder name after today's date)", min_length=2, max_length=70)
+        idea: str = Field(..., description="The idea as agreed with the owner: what the video is, the angle, what must not get lost", min_length=5, max_length=6000)
+
+    @mcp.tool(name="studio_new_video", annotations={"readOnlyHint": False, "destructiveHint": False})
+    async def studio_new_video(params: NewVideoInput) -> str:
+        """Channel Manager: start a new video once the owner and you agree what it is.
+
+        Makes its folder in the open jobs with IDEA.md, and queues its set-up (research if it
+        needs any, then the script). Returns the folder name, which is the job id from then on.
+        """
+        try:
+            job = jobs.create_job(params.title, params.idea)
+        except FileExistsError as e:
+            return f"Error: {e}"
+        except (ValueError, PermissionError) as e:
+            return f"Error: {e}"
+        studio.post(_ROOT, job, "user", params.idea)
+        t = studio.add_task(_ROOT, job, "intake", params.idea)
+        return f"✓ made the folder `{job}`; its set-up is task {t['id']}. Tell the owner its chat is on the video now."
 
     class JobInput(BaseModel):
         model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")

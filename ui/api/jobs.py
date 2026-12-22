@@ -75,6 +75,7 @@ class JobUpdate(BaseModel):
     job: str = Field(..., min_length=1, max_length=300)
     stages: dict[str, str | None] | None = None
     archived: bool | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=120)      # the working title shown on the board
     archived_auto: bool = False          # true = go back to automatic archiving
     pinned: bool | None = None
     deadline: str | None = Field(default=None, max_length=10)
@@ -110,6 +111,22 @@ async def api_v1_job_update(body: JobUpdate):
         raise HTTPException(404, str(e))
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+class ArchiveBody(BaseModel):
+    job: str = Field(..., min_length=1, max_length=300)
+
+
+@router.post("/api/v1/jobs/archive_now")
+async def api_v1_job_archive_now(body: ArchiveBody):
+    """Archive project: move a finished video's folder out of the open jobs into the archive on the NAS."""
+    from core import organiser
+    try:
+        dst = await asyncio.to_thread(organiser.archive, body.job)
+    except (ValueError, FileExistsError, PermissionError) as e:
+        raise HTTPException(400, str(e)[0].upper() + str(e)[1:])
+    jobs.log_activity(ROOT, f"Archived “{body.job[9:] or body.job}” (by hand)", body.job, "you")
+    return {"ok": True, "to": str(dst.relative_to(jobs.youtube_root()))}
 
 
 class MatchBody(BaseModel):

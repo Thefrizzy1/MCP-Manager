@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowUpToLine, Clapperboard, ExternalLink, FlaskConical, GripVertical, Plus, X } from 'lucide-react'
 import { api } from '@/lib/api'
 import { PageHead, PageBody } from '@/components/PageHead'
+import { Figure } from '@/components/Figure'
 import { Card, CardHeader } from '@/components/ui/Card'
 import { Button } from '@/components/ui/Button'
 import { useToast } from '@/components/ui/Toast'
@@ -451,6 +452,14 @@ export function Models() {
           </Card>
         </div>
       </PageBody>
+      <Figure
+        desk="models"
+        who="workflow_maker"
+        name="Workflow Maker"
+        about="Models, tests and workflows"
+        hello="Hey. I keep the list of models and what was tested where. Ask me what is queued, or tell me a model to test."
+        options={['What is queued and what is running?', 'Test all new models on the 3060', 'What failed last night?', 'Queue this model: …']}
+      />
     </>
   )
 }

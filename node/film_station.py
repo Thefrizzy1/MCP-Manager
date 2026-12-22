@@ -357,14 +357,46 @@ class Station:
         self._tried: dict[str, str] = {}
         self._card: tuple[float, list[Path]] = (0.0, [])
         self.plutus = "off"                 # the link to the Film page: off, on, away
+        self._mics: tuple[float, list[str]] = (0.0, [])
         for t in self.list():               # a take cut off by a restart is still worth finishing
             if t["state"] == "recording":
                 self.save({**t, "state": "waiting", "note": "The station stopped during this take."})
             elif t["state"] not in ("done", "waiting"):
                 self.save({**t, "state": "waiting"})
 
-    def does(self, step: str) -> bool:
-        return bool({**dict.fromkeys(STEPS, True), **self.settings.get("steps", {})}.get(step, True))
+    def does(self, step: str, take: dict | None = None) -> bool:
+        """Is this step on? A take keeps the switches it was recorded with: changing them later
+        (for a voice-over, say) must not change what happens to a take that is still waiting."""
+        chosen = (take or {}).get("steps") or self.settings.get("steps", {})
+        return bool({**dict.fromkeys(STEPS, True), **chosen}.get(step, True))
+
+    def blocked(self) -> str:
+        """Why Record cannot be pressed now, or '' when it can. The camera only counts when Record is to start it."""
+        name = self.settings.get("mic")
+        if not name:
+            return "Choose a microphone."
+        now = time.time()
+        if now - self._mics[0] > 3:
+            self._mics = (now, microphones())
+        if name not in self._mics[1]:
+            return f"{name} is not connected."
+        if self.does("camera"):
+            self.camera.plugged()
+            if not (self.camera.cable or self.camera.feed or self.camera.state not in ("closed",)):
+                return "The camera is not connected. Switch it on and plug it in."
+        if self.settings.get("video") not in self.videos():
+            return "Choose the video's folder (is the share connected?)."
+        return ""
+
+    def tidy(self, take: dict) -> None:
+        """Everything of this take is on the NAS: the working copies here are not kept."""
+        folder = self.folder(take["id"])
+        for p in folder.iterdir():
+            if p.name != "take.json":
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
 
     def camera_ready(self, wait: float = 14.0) -> bool:
         """EOS Utility with its live view is what starts the camera. Open it if it is not there, and give it a moment."""
@@ -446,6 +478,11 @@ class Station:
             if self.current:
                 raise RuntimeError("already recording")
             video, name = self.settings.get("video"), self.settings.get("mic")
+            if self.does("camera"):
+                self.camera.look()              # fresh, not what the watch saw a few seconds ago
+            why = self.blocked()
+            if why:
+                raise RuntimeError(why)
             if not name:
                 raise RuntimeError("choose a microphone first")
             if video not in self.videos():
@@ -464,6 +501,7 @@ class Station:
                 raise
             self.mic = mic
             take = {"id": tid, "video": video, "state": "recording", "started": time.time(), "usb": False, "note": "",
+                    "steps": {k: self.does(k) for k in STEPS},
                     "before": [c.name for c in self.card_clips()], "done": [], "progress": 0}
             if not self.does("camera"):
                 pass                            # switched off: the camera is started by hand
@@ -547,12 +585,8 @@ class Station:
     def finish(self, take: dict) -> None:
         folder = self.folder(take["id"])
         mic = folder / "mic.wav"
-        if not self.does("fetch"):              # no clip wanted: the voice itself is the take
-            self.importing.release()
-            try:
-                self.sound_only(take["id"])
-            finally:
-                self.importing.acquire()
+        if not self.does("fetch", take):        # no clip wanted: the voice itself is the take
+            self._voice(take)
             return
         mic_len = film_sync.probe(mic)["duration"]
         used = {d["clip"] for t in self.list() for d in t["done"]}
@@ -568,7 +602,7 @@ class Station:
                 return abs(film_sync.probe(item[1])["duration"] - mic_len)
             except ValueError:
                 return 1e9
-        covered, names = 0.0, set()
+        covered, names, last = float(take.get("covered", 0.0)), set(), float(take.get("until", 0.0))
         for name, source in sorted(fresh, key=far):
             if covered > 0.85 * mic_len:
                 break
@@ -593,27 +627,44 @@ class Station:
                 continue
             names.add(name)
             covered += max(0.0, min(mic_len, m["offset"] + length) - max(0.0, m["offset"]))
+            last = max(last, m["offset"] + length)
+            take.update(covered=round(covered, 1), until=round(last, 1))
             take.update(state="delivering", progress=0)
             self.save(take)
-            if self.does("sync"):
+            if self.does("sync", take):
                 made = folder / f"{take['id']} {Path(name).stem}.mov"
                 film_sync.combine(clip, mic, m, made)
                 to = self.deliver(made, take)
                 made.unlink()               # the clip and the mic recording stay here
             else:                           # switched off: the clip as it is, and the microphone beside it
                 to = self.deliver(clip, take, f"{take['id']} {name}")
-                self.deliver(mic, take, f"{take['id']} {Path(name).stem} mic.wav")
             done = {"clip": name, "file": str(to), "spread_ms": m["spread_ms"]}
             take["done"].append(done)
-            if self.does("words"):
+            if self.does("words", take):
                 take.update(state="transcribing", progress=0)
                 self.save(take)
                 done["words"] = self.write_words(mic, to, start=max(0.0, m["offset"]), length=length)
             self.save(take)
-        take.update(state="done" if take["done"] else "waiting", progress=0)
+        # The microphone starts before the camera and stops after it, so some uncovered sound at both ends is
+        # normal. A minute of voice after the last clip ends means the camera went on into another clip.
+        whole = covered > 0.85 * mic_len or last >= mic_len - 60
+        if take["done"] and not take.get("mic_sent"):
+            try:                                # the voice by itself goes along, so nothing of the take stays only here
+                self.deliver(mic, take, f"{take['id']} mic.wav")
+                take["mic_sent"] = True
+            except (OSError, RuntimeError) as e:
+                take["note"] = f"The microphone file is still on this Mac ({e})."
+        if take["done"] and not whole:
+            # The camera split the take over several clips and not all are here yet, or it stopped early.
+            # What is here is delivered; the working copies stay, so the rest can still be lined up.
+            take["note"] = take["note"] or "Only part of this take has a clip so far. Export again when the rest is on the camera."
+        take["tidy"] = bool(take.get("mic_sent") and whole)
+        take.update(state="done" if take["done"] and whole else "waiting", progress=0)
         if not take["done"] and not take["note"]:
             take["note"] = "None of the new clips has the same sound as this take."
         self.save(take)
+        if take.get("tidy"):
+            self.tidy(take)
 
     def write_words(self, sound: Path, beside: Path, start: float = 0.0, length: float = 0.0) -> str:
         """What was said, as .srt and .txt next to the delivered file. '' when it could not be made:
@@ -688,21 +739,27 @@ class Station:
             take = self.load(tid)
             if take["state"] != "waiting":
                 raise RuntimeError("this take is not waiting for a clip")
-            take.update(state="delivering", progress=0, note="")
-            self.save(take)
-            try:
-                to = self.deliver(self.folder(tid) / "mic.wav", take, f"{tid} voice.wav")
-            except (OSError, RuntimeError) as e:
-                self.save({**take, "state": "waiting", "note": str(e)})
-                raise
-            done = {"clip": "", "file": str(to)}
-            take["done"].append(done)
-            if self.does("words"):
-                self.save({**take, "state": "transcribing", "progress": 0})
-                done["words"] = self.write_words(self.folder(tid) / "mic.wav", to)
-            self.save({**take, "state": "done", "progress": 0})
+            self._voice(take)
         finally:
             self.importing.release()
+
+    def _voice(self, take: dict) -> None:
+        """Deliver a take's microphone recording as the take. The caller holds ``importing``."""
+        tid = take["id"]
+        take.update(state="delivering", progress=0, note="")
+        self.save(take)
+        try:
+            to = self.deliver(self.folder(tid) / "mic.wav", take, f"{tid} voice.wav")
+        except (OSError, RuntimeError) as e:
+            self.save({**take, "state": "waiting", "note": str(e)})
+            raise
+        done = {"clip": "", "file": str(to)}
+        take["done"].append(done)
+        if self.does("words", take):
+            self.save({**take, "state": "transcribing", "progress": 0})
+            done["words"] = self.write_words(self.folder(tid) / "mic.wav", to)
+        self.save({**take, "state": "done", "progress": 0})
+        self.tidy(take)
 
     def listen(self) -> None:
         """Keep the level meter alive only while somebody looks at the page."""
@@ -811,6 +868,7 @@ class Station:
                            "cable": self.camera.cable, "feed": self.camera.feed},
                 "share": bool(self.videos()), "plutus": self.plutus,
                 "rolling": bool(take and take.get("usb")), "steps": {k: self.does(k) for k in STEPS},
+                "blocked": "" if take else self.blocked(),
                 "card": any(p.is_relative_to(self.volumes) for p in self.card_clips()), "prompter": {"state": self.prompter.state, "title": self.prompter.title,
                              **{k: self.prompter.screen.get(k) for k in ("playing", "percent", "part")}},
                 "takes": self.list()[:12]}

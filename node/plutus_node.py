@@ -261,6 +261,33 @@ def _adapter_mac(cfg: dict) -> str:
     return ""
 
 
+def readiness(cfg: dict) -> list[dict]:
+    """What this machine can do for Plutus right now, as a short checklist for the Overview.
+    Only what is set up here is listed: a machine without ComfyUI simply has no ComfyUI line."""
+    out: list[dict] = []
+
+    def add(rid: str, label: str, state: str, note: str = "") -> None:
+        out.append({"id": rid, "label": label, "state": state, "note": note})
+
+    if cfg.get("comfy_dir"):
+        there = (Path(cfg["comfy_dir"]) / "main.py").is_file()
+        add("comfy", "ComfyUI", "ready" if there and comfy_up(cfg) else "off" if there else "missing",
+            "" if there and comfy_up(cfg) else "Starts by itself when a test comes in." if there else "comfy_dir does not hold ComfyUI.")
+    if resolve_app():
+        st = resolve_state(cfg)
+        add("davinci", "DaVinci", "ready" if st["ready"] else "off",
+            "" if st["ready"] else "Open, but the bridge is off." if st["running"] else "Closed. It is opened when an edit starts.")
+        share = bool(cfg.get("videos_dir") and Path(cfg["videos_dir"]).is_dir()) or bool(MAC and job_folder_here(cfg, "") )
+        missing = [w for w, ok in (("DaVinci reachable", st["ready"]), ("Claude signed in", st["claude"]), ("the video share", share)) if not ok]
+        add("editing", "Editing", "ready" if not missing else "off", "" if not missing else "Needs: " + ", ".join(missing) + ".")
+    if cfg.get("videos_dir") or MAC:
+        on = bool(job_folder_here(cfg, ""))
+        add("share", "Video share", "ready" if on else "off", "" if on else "The share with the videos is not connected.")
+    if "render_html" in cfg.get("kinds", []):
+        add("render", "Thumbnails", "ready")
+    return out
+
+
 def specs(cfg: dict) -> dict:
     if "fixed" not in _STATIC:
         _STATIC["fixed"] = {"cores": os.cpu_count() or 0, "ram_gb": ram_gb(),
@@ -272,6 +299,10 @@ def specs(cfg: dict) -> dict:
     except OSError:
         pass
     out.update(gpu_now())
+    try:
+        out["ready"] = readiness(cfg)
+    except Exception:                               # noqa: BLE001 - a checklist must never stop the report
+        pass
     return out
 
 
@@ -650,24 +681,31 @@ def run_edit_turn(cfg: dict, turn: dict) -> dict:
     if os.getenv("PLUTUS_MCP_TOKEN"):
         plutus_server["headers"] = {"Authorization": "Bearer " + os.environ["PLUTUS_MCP_TOKEN"]}
     conf = work / "mcp.json"
-    conf.write_text(json.dumps({"mcpServers": {"plutus": plutus_server, "davinci-resolve": {"type": "stdio", **resolve_mcp(cfg)}}}))
-    if not WIN:
-        conf.chmod(0o600)
+    conf.unlink(missing_ok=True)
+    # It holds the Plutus token: private from the moment it exists.
+    with os.fdopen(os.open(conf, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as fh:
+        json.dump({"mcpServers": {"plutus": plutus_server, "davinci-resolve": {"type": "stdio", **resolve_mcp(cfg)}}}, fh)
     prompt = turn["prompt"].replace("{folder}", folder or "(not connected on this computer: say so, and ask for the share to be connected)")
-    allowed = list(turn.get("allowed") or []) + ["mcp__davinci-resolve", "Read", "Glob", "Grep"]
+    allowed = list(turn.get("allowed") or []) + ["mcp__davinci-resolve"]
 
     def session(resume: str) -> dict:
-        cmd = [claude_bin(cfg), "-p", prompt, "--output-format", "json", "--permission-mode", "acceptEdits",
-               "--mcp-config", str(conf), "--strict-mcp-config", "--allowedTools", ",".join(allowed)]
-        if folder:
-            cmd += ["--add-dir", folder]
+        # Only what is listed may be used: DaVinci and a few Plutus tools. No shell, no reading or writing
+        # files on this computer (DaVinci imports media by its path, documents go through Plutus), no web,
+        # and none of DaVinci's own script-running tools: an unattended session must not do more than edit.
+        # The prompt goes in on stdin: it can be longer than a command line may be.
+        cmd = [claude_bin(cfg), "-p", "--output-format", "json",
+               "--mcp-config", str(conf), "--strict-mcp-config", "--allowedTools", ",".join(allowed),
+               "--disallowedTools", "Bash,Read,Glob,Grep,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task,"
+               "mcp__davinci-resolve__script_plugin,mcp__davinci-resolve__fuse_plugin,mcp__davinci-resolve__dctl,"
+               "mcp__davinci-resolve__setup"]
         if resume:
             cmd += ["--resume", resume]
         if MODEL_FLAG.get(turn.get("model", "")):
             cmd += ["--model", MODEL_FLAG[turn["model"]]]
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC")) and k != "PLUTUS_MCP_TOKEN"}
         try:
-            r = subprocess.run(cmd, cwd=str(work), env=env, capture_output=True, text=True, timeout=int(cfg["edit_minutes"]) * 60)
+            r = subprocess.run(cmd, cwd=str(work), env=env, input=prompt, capture_output=True, text=True,
+                               timeout=int(cfg["edit_minutes"]) * 60)
         except subprocess.TimeoutExpired:
             return {"is_error": True, "result": f"I stopped after {cfg['edit_minutes']} minutes on this step. Tell me to carry on, or what to change."}
         (work / "last.json").write_text(r.stdout[-200000:])
@@ -682,7 +720,7 @@ def run_edit_turn(cfg: dict, turn: dict) -> dict:
 
     res = session(turn.get("resume", ""))
     text = str(res.get("result") or "").strip()
-    if turn.get("resume") and res.get("is_error") and "session" in text.lower():
+    if turn.get("resume") and res.get("is_error") and re.search(r"no conversation found|session.*(not found|does not exist)", text, re.I):
         res = session("")                           # the old session is gone here: start from the log
         text = str(res.get("result") or "").strip()
     low = text.lower()
@@ -716,12 +754,30 @@ def edit_tick(cfg: dict) -> float:
     if not turn:
         return 4.0 if ask.get("open") else 20.0
     log(f"editor: turn {turn['task']['id']} on {turn['task']['job']}")
+    working = threading.Event()
+
+    def alive() -> None:
+        """A turn can take an hour. Keep saying this computer is here, or it shows as switched off."""
+        while not working.wait(20):
+            try:
+                plutus(cfg, "edit_next", {"machine": cfg["machine"], "resolve_json": json.dumps(resolve_state(cfg)), "busy": True})
+            except Exception:                       # noqa: BLE001 - a missed sign of life is not worth stopping for
+                pass
+    threading.Thread(target=alive, daemon=True).start()
     try:
         out = run_edit_turn(cfg, turn)
     except Exception as e:                          # noqa: BLE001 - the owner must hear about it in the chat
         out = {"ok": False, "text": f"Something went wrong on this computer: {e}"}
-    plutus(cfg, "edit_report", {"task_id": turn["task"]["id"], "ok": bool(out.get("ok")), "text": out.get("text", ""),
-                                "session": out.get("session", ""), "again": bool(out.get("again"))})
+    finally:
+        working.set()
+    for attempt in range(4):                        # an answer that does not arrive leaves the chat on "working"
+        try:
+            plutus(cfg, "edit_report", {"task_id": turn["task"]["id"], "ok": bool(out.get("ok")), "text": out.get("text", ""),
+                                        "session": out.get("session", ""), "again": bool(out.get("again"))})
+            break
+        except Exception as e:                      # noqa: BLE001
+            log(f"editor: could not report turn {turn['task']['id']} (try {attempt + 1}): {e}")
+            time.sleep(5 * (attempt + 1))
     return 1.0
 
 

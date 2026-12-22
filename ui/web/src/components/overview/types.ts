@@ -36,6 +36,8 @@ export interface Machine {
   schedule?: Schedule
   form?: 'server' | 'laptop' | 'nas' | 'tower'
   specs?: Specs
+  /** What it can do right now, as it reports it itself. */
+  ready?: { id: string; label: string; state: 'ready' | 'off' | 'missing'; note: string }[]
   /** What the machine last said about DaVinci Resolve. Absent = it has none (or no node yet). */
   resolve?: { installed: boolean; running: boolean; ready: boolean; claude: boolean; why: string; fresh?: boolean }
 }

@@ -28,8 +28,18 @@ KIND_AGENT = {
     "thumbnail": "thumbnail", "edit_plan": "editor", "motion": "motion",
     "shorts": "shorts", "upload_pack": "publisher",
     "edit": "editor",                   # hands-on editing in DaVinci, on the machine it was dropped on
+    "desk_models": "workflow_maker",    # the figure on the Models page
+    "desk_film": "director",            # the figure on the Film page
 }
-MANY = ("chat", "edit")                 # kinds where every request is its own task
+MANY = ("chat", "edit", "desk_models", "desk_film")     # kinds where every request is its own task
+DESKS = {"videos": "chat", "models": "desk_models", "film": "desk_film"}     # page -> the kind of task a message there is
+
+
+def task_thread(kind: str, job: str) -> str:
+    """Where a task's conversation is kept. The manager's is the video's own thread; a desk has one per video."""
+    if kind == "edit":
+        return edit_thread(job)
+    return f"{kind}:{job}" if kind.startswith("desk_") else job
 OPEN = ("queued", "running")
 CLOSED_OK = ("done", "not_required", "approved")
 STATUSES = OPEN + CLOSED_OK + ("failed", "cancelled")
@@ -114,10 +124,12 @@ def next_task(root: Path, agents: list[str], machine: str = "", kinds: list[str]
     with _LOCK, _connect(root) as con:
         marks = ",".join("?" * len(agents))
         rows = con.execute(f"SELECT * FROM tasks WHERE status='queued' AND agent IN ({marks}) ORDER BY "
-                           "CASE kind WHEN 'chat' THEN 0 WHEN 'intake' THEN 1 ELSE 2 END, id", agents).fetchall()
+                           "CASE WHEN kind='chat' OR kind LIKE 'desk_%' THEN 0 WHEN kind='intake' THEN 1 ELSE 2 END, id",
+                           agents).fetchall()
         for r in rows:
-            if (r["target"] and r["target"] != machine) or (kinds and r["kind"] not in kinds):
-                continue                            # pinned to another machine, or not this dispatcher's kind of work
+            if (r["target"] and r["target"] != machine) or (kinds and r["kind"] not in kinds) \
+                    or (r["kind"] == "edit" and "edit" not in (kinds or ())):
+                continue        # pinned to another machine, not this dispatcher's kind, or a hands-on turn nobody asked for
             if r["after"]:
                 dep = con.execute("SELECT status FROM tasks WHERE id=?", (r["after"],)).fetchone()
                 if dep and dep["status"] not in CLOSED_OK:
@@ -260,6 +272,19 @@ def edit_done(root: Path, edit_id: int) -> dict:
         return _row(con.execute("SELECT * FROM edits WHERE id=?", (edit_id,)).fetchone())
 
 
+def edit_cut_off(root: Path, job: str, machine: str) -> list[int]:
+    """Turns marked running on a machine that is asking for work: it is not running them (it restarted,
+    or its report got lost). They end as failed, so the chat is not stuck on "working" forever."""
+    now = int(time.time())
+    with _LOCK, _connect(root) as con:
+        ids = [r["id"] for r in con.execute(
+            "SELECT id FROM tasks WHERE job=? AND kind='edit' AND status='running' AND machine=?", (job, machine))]
+        for tid in ids:
+            con.execute("UPDATE tasks SET status='failed', reason='cut off', finished=? WHERE id=?", (now, tid))
+            con.execute("UPDATE runs SET finished=?, ok=0, text='cut off' WHERE task_id=? AND finished=0", (now, tid))
+        return ids
+
+
 def edit_session(root: Path, edit_id: int, session: str) -> None:
     """Remember the editor's session on its machine, so the next message continues it."""
     with _LOCK, _connect(root) as con:
@@ -359,12 +384,15 @@ _AGENT_ACTIVITY = {
     "shorts": ("shorts", "youtube", "Finding Shorts moments"),
     "publisher": ("publish", "youtube", "Preparing the upload"),
     "workflow_maker": ("test", "comfyui", "Testing a workflow"),
+    "director": ("review", "", "Looking at the shoot"),
     "workflow_manager": ("review", "github", "Checking the published workflows"),
 }
 # (agent, kind of run) -> a better answer than the agent's default
 _RUN_ACTIVITY = {
     ("manager", "round"): ("email", "proton", "Reading email"),
     ("manager", "chat"): ("plan", "", "Answering in the chat"),
+    ("workflow_maker", "desk_models"): ("plan", "comfyui", "Talking models with you"),
+    ("director", "desk_film"): ("review", "", "Talking the shoot through"),
     ("manager", "intake"): ("plan", "", "Setting up a new video"),
     ("researcher", "round"): ("research", "web", "Scanning the niche"),
 }

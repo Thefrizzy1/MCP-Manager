@@ -39,7 +39,8 @@ class Station:
     async def sync(self, status: dict, frame: str, after: int, watched: bool) -> dict:
         """The station reports and waits for buttons: up to a second while watched, else ten."""
         self.status, self.seen = status, time.time()
-        if frame or not status.get("camera", {}).get("picture"):
+        camera = status.get("camera")
+        if frame or not (isinstance(camera, dict) and camera.get("picture")):
             self.frame = frame
         if after >= 0 and self.seq <= after:
             ev = asyncio.Event()

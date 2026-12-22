@@ -6,11 +6,11 @@ import { PageHead, PageBody } from '@/components/PageHead'
 import { Card, CardHeader } from '@/components/ui/Card'
 import { Button } from '@/components/ui/Button'
 import { Drawer } from '@/components/ui/Drawer'
+import { Figure } from '@/components/Figure'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { useToast } from '@/components/ui/Toast'
 import { cn } from '@/lib/cn'
 import { navigate } from '@/lib/router'
-import { Modal } from '@/components/ui/Modal'
 
 type Status = 'todo' | 'active' | 'done' | 'skipped'
 interface Stage {
@@ -34,6 +34,8 @@ interface Job {
   last_activity: number | null
   idle_days: number | null
   archived: boolean
+  /** Where the folder sits on the NAS: open, archive or flat. */
+  where?: string
   archived_manual: boolean
   pinned: boolean
   deadline: string
@@ -470,10 +472,40 @@ function JobDrawer({ id, onClose }: { id: string; onClose: () => void }) {
         <p className="text-[13px] text-ink-3">Loading…</p>
       ) : (
         <div className="space-y-5">
-          <div className="flex gap-2">
+          <label className="block text-[11.5px] text-ink-3">
+            Title (click to rename)
+            <input
+              key={job.title}
+              defaultValue={job.title}
+              aria-label="Title of this video"
+              onBlur={(e) => e.target.value.trim() && e.target.value.trim() !== job.title && save({ title: e.target.value.trim() })}
+              onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+              className="mt-0.5 h-9 w-full rounded-[var(--radius-sm)] border border-transparent bg-transparent px-2 text-[16px] font-semibold text-ink hover:border-border-strong focus:border-accent focus:bg-surface"
+            />
+          </label>
+          <div className="flex flex-wrap gap-2">
             <Button size="sm" onClick={() => save({ pinned: !job.pinned })}>
               <Pin size={13} /> {job.pinned ? 'Unpin' : 'Pin'}
             </Button>
+            {job.published && job.where === 'open' && (
+              <Button
+                size="sm"
+                variant="primary"
+                title="Moves the folder on the NAS from the open jobs into the archive"
+                onClick={async () => {
+                  try {
+                    const r = await api.post<{ to: string }>('/api/v1/jobs/archive_now', { job: job.id })
+                    toast.success(`Archived to ${r.to}.`)
+                    qc.invalidateQueries({ queryKey: ['jobs'] })
+                    onClose()
+                  } catch (e) {
+                    toast.error(e instanceof Error ? e.message : String(e))
+                  }
+                }}
+              >
+                <Archive size={13} /> Archive project
+              </Button>
+            )}
             <Button size="sm" onClick={() => save({ archived: !job.archived })}>
               {job.archived ? <ArchiveRestore size={13} /> : <Archive size={13} />}
               {job.archived ? 'Bring back' : 'Archive'}
@@ -646,10 +678,15 @@ export function Jobs() {
   const [open, setOpen] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [filter, setFilter] = useState<string | null>(null) // null = all, '' = unlabelled
-  const [adding, setAdding] = useState(false)
-  const [idea, setIdea] = useState('')
-  const [title, setTitle] = useState('')
+  const [talking, setTalking] = useState(false)
+  const [seed, setSeed] = useState<string | undefined>(undefined)
+
   const toast = useToast()
+  const qc = useQueryClient()
+  const { data, isLoading } = useQuery({
+    queryKey: ['jobs'],
+    queryFn: () => api.get<Board>('/api/v1/jobs'),
+  })
 
   async function act(job: Job, a: Job['actions'][number]) {
     if (a.route) return navigate(`${a.route}?job=${encodeURIComponent(job.id)}`)
@@ -661,24 +698,6 @@ export function Jobs() {
       toast.error(String(e))
     }
   }
-
-  async function addIdea() {
-    try {
-      const r = await api.post<{ job: string }>('/api/v1/studio/idea', { idea, title })
-      setAdding(false)
-      setIdea('')
-      setTitle('')
-      qc.setQueryData(['jobs'], await api.get<Board>('/api/v1/jobs?refresh=1'))
-      navigate(`chat?job=${encodeURIComponent(r.job)}`)
-    } catch (e) {
-      toast.error(String(e))
-    }
-  }
-  const qc = useQueryClient()
-  const { data, isLoading } = useQuery({
-    queryKey: ['jobs'],
-    queryFn: () => api.get<Board>('/api/v1/jobs'),
-  })
 
   async function rescan() {
     setRefreshing(true)
@@ -700,8 +719,23 @@ export function Jobs() {
         title="YouTube Studio"
                 actions={
           <>
-            <Button size="sm" variant="primary" onClick={() => setAdding(true)}>
-              <Plus size={14} /> Add an idea
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={async () => {
+                // An empty video at the start: rename it and talk it through in its own chat.
+                try {
+                  const r = await api.post<{ job: string }>('/api/v1/film/folder', { title: 'New video', numbered: true })
+                  qc.setQueryData(['jobs'], await api.get<Board>('/api/v1/jobs?refresh=1'))
+                  setOpen(r.job)
+                  setSeed('')
+                  setTalking(true)
+                } catch (e) {
+                  toast.error(e instanceof Error ? e.message : String(e))
+                }
+              }}
+            >
+              <Plus size={14} /> New idea
             </Button>
             <Button size="sm" onClick={rescan} disabled={refreshing}>
               <RefreshCw size={13} className={refreshing ? 'animate-spin' : ''} /> Rescan
@@ -776,31 +810,21 @@ export function Jobs() {
         )}
       </PageBody>
       {open && <JobDrawer id={open} onClose={() => setOpen(null)} />}
-      {adding && (
-        <Modal open onClose={() => setAdding(false)} title="Add an idea">
-          <div className="space-y-3">
-            <textarea
-              autoFocus
-              value={idea}
-              onChange={(e) => setIdea(e.target.value)}
-              placeholder="Describe the video in your own words. The Channel Manager sets up the rest."
-              className="h-40 w-full rounded-[var(--radius-sm)] border border-border-strong bg-surface p-3 text-[14px] text-ink"
-            />
-            <input
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="Working title (optional)"
-              className="h-9 w-full rounded-[var(--radius-sm)] border border-border-strong bg-surface px-3 text-[13px] text-ink"
-            />
-            <div className="flex justify-end gap-2">
-              <Button onClick={() => setAdding(false)}>Cancel</Button>
-              <Button variant="primary" disabled={idea.trim().length < 5} onClick={addIdea}>
-                Start
-              </Button>
-            </div>
-          </div>
-        </Modal>
-      )}
+      <Figure
+        desk="videos"
+        who="manager"
+        name="Channel Manager"
+        job={open ?? undefined}
+        about={open ? (data?.jobs.find((x) => x.id === open)?.title ?? open) : 'New ideas and the whole channel'}
+        hello={open ? 'How can I help with this one? Tell me the idea, ask what the next step is, or say what you want made or changed. I bring in the researcher, the writer and the others.' : 'Got an idea? Tell me in your own words. I check what we have, say what is in the way, and set the video up when we agree.'}
+        options={open ? ['What is the next step?', 'Here is the idea: …', 'Research this first', 'What is missing before publishing?'] : ['I have a new video idea: …', 'What should I work on next?', 'Is this possible: …']}
+        open={talking}
+        seed={seed}
+        onOpenChange={(o) => {
+          setTalking(o)
+          if (!o) setSeed(undefined)
+        }}
+      />
     </>
   )
 }

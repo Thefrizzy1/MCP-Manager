@@ -204,7 +204,7 @@ def test_every_service_tool_is_gated_not_just_the_carded_ones():
                             "studio_next_task", "studio_finish_task", "studio_delegate", "studio_tasks",
                             "studio_thread", "jobs_read_doc", "jobs_write_doc", "library_list", "library_read", "studio_view_image",
                             "thumbnail_render", "node_fetch_render", "node_put_render", "jobs_video_frames",
-                            "edit_next", "edit_report", "edit_say", "edit_log"}, ungated
+                            "edit_next", "edit_report", "edit_say", "edit_log", "studio_new_video"}, ungated
     for name in ("nextcloud_upload_file", "nextcloud_delete_file",
                  "nextcloud_move_file", "fs_delete"):
         assert tmap.get(name), f"{name} is not gated by any connection"

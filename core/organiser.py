@@ -60,7 +60,7 @@ def archive(job_id: str) -> Path:
     if dst.exists():
         raise FileExistsError(f"{dst.relative_to(jobs.youtube_root())} already exists")
     try:
-        for parent in (dst.parent.parent, dst.parent):          # year, then month
+        for parent in (dst.parent.parent.parent, dst.parent.parent, dst.parent):   # the archive itself, year, month
             if not parent.is_dir():
                 parent.mkdir()
                 jobs.inherit(parent)

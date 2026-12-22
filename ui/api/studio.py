@@ -83,6 +83,43 @@ async def api_studio_say(body: SayBody):
     return await api_studio_thread(body.job) | {"posted": msg["id"]}
 
 
+# ── desks: the figure on a page that you talk to ─────────────────────────────
+def _desk(desk: str, job: str) -> tuple[str, str]:
+    """(kind of task, thread) for a message at a desk. ``job`` is a video folder or the channel."""
+    if desk not in studio.DESKS:
+        raise HTTPException(400, "Unknown desk")
+    kind = studio.DESKS[desk]
+    return kind, studio.task_thread(kind, job)
+
+
+@router.get("/api/v1/desk/thread")
+async def api_desk_thread(desk: str, job: str = studio.CHANNEL):
+    """The conversation with a page's figure about one video (or about the channel)."""
+    if job != studio.CHANNEL and not await asyncio.to_thread(jobs.job_folder, job):
+        raise HTTPException(404, "No such video")
+    kind, thread = _desk(desk, job)
+    open_tasks = [t for t in studio.tasks(ROOT, job, open_only=True) if t["kind"] == kind]
+    return {"desk": desk, "job": job, "messages": studio.thread(ROOT, thread, limit=60),
+            "busy": any(t["status"] == "running" for t in open_tasks), "queued": sum(1 for t in open_tasks if t["status"] == "queued"),
+            "waiting_for": next((t["reason"] for t in open_tasks if t["reason"]), "")}
+
+
+class DeskSay(BaseModel):
+    desk: str = Field(..., max_length=20)
+    job: str = Field(default=studio.CHANNEL, max_length=300)
+    text: str = Field(..., min_length=1, max_length=8000)
+
+
+@router.post("/api/v1/desk/say")
+async def api_desk_say(body: DeskSay):
+    if body.job != studio.CHANNEL and not await asyncio.to_thread(jobs.job_folder, body.job):
+        raise HTTPException(404, "No such video")
+    kind, thread = _desk(body.desk, body.job)
+    studio.post(ROOT, thread, "user", body.text)
+    studio.add_task(ROOT, body.job, kind, body.text)
+    return await api_desk_thread(body.desk, body.job)
+
+
 class TaskBody(BaseModel):
     id: int
     status: str = Field(..., max_length=12)       # queued (retry) | cancelled | approved

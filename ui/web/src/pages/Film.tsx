@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Camera, Check, ChevronDown, ChevronLeft, ChevronRight, Circle, FolderOpen, FolderPlus, Mic, MonitorPlay, Pause, Play, RotateCcw, SkipBack, SkipForward, Square, Upload } from 'lucide-react'
 import { api } from '@/lib/api'
 import { PageHead } from '@/components/PageHead'
+import { Figure } from '@/components/Figure'
 import { Button } from '@/components/ui/Button'
 import { useToast } from '@/components/ui/Toast'
 import { cn } from '@/lib/cn'
@@ -58,6 +59,8 @@ interface Station {
   frame?: string
   /** The camera was started by Record and is rolling. */
   rolling?: boolean
+  /** Why Record cannot be pressed right now ('' = it can). */
+  blocked?: string
   steps?: Record<string, boolean>
 }
 const STEP: [string, string, string][] = [
@@ -190,13 +193,14 @@ function StationBar({ st, job, press }: { st: Station; job: string; press: (cmd:
         </span>
         <span className="text-[11px] text-ink-3">24-bit · 48 kHz</span>
       </label>
-      <span className="flex items-center gap-1" aria-label="What happens around a take">
+      <span className="flex items-center gap-2.5" aria-label="What happens around a take">
         {STEP.map(([id, label, what]) => {
           const on = st.steps?.[id] !== false
           return (
-            <button key={id} title={`${what}. ${on ? 'On' : 'Off'}: click to switch.`} aria-pressed={on} disabled={st.recording} onClick={() => press('step', `${id}=${on ? 'off' : 'on'}`)} className={cn('h-6 rounded-full border px-2 text-[11px]', on ? 'border-ok/60 bg-ok/10 text-ink' : 'border-border text-ink-3 line-through')}>
+            <label key={id} title={what} className="flex cursor-pointer items-center gap-1 text-[11.5px] text-ink-2">
+              <input type="checkbox" checked={on} disabled={st.recording} onChange={() => press('step', `${id}=${on ? 'off' : 'on'}`)} className="h-3.5 w-3.5 accent-[var(--accent)]" />
               {label}
-            </button>
+            </label>
           )
         })}
       </span>
@@ -205,8 +209,9 @@ function StationBar({ st, job, press }: { st: Station; job: string; press: (cmd:
       {st.recording ? (
         <Button size="sm" variant="primary" className="!bg-danger" onClick={() => press('stop')}><Square size={12} /> Stop · {clock(st.seconds ?? 0)}</Button>
       ) : (
-        <Button size="sm" variant="primary" disabled={!st.mic || !st.video} onClick={() => press('record')}><Circle size={12} className="fill-current" /> Record</Button>
+        <Button size="sm" variant="primary" disabled={!!st.blocked || !st.mic || !st.video} title={st.blocked || undefined} onClick={() => press('record')}><Circle size={12} className="fill-current" /> Record</Button>
       )}
+      {!st.recording && st.blocked && <div className="basis-full text-[12px] text-warn">Record is off: {st.blocked}</div>}
       {(st.notes?.length ?? 0) > 0 && <div className="basis-full text-[12px] text-warn">{st.notes!.join(' ')}</div>}
       {!st.share && <div className="basis-full text-[12px] text-warn">The video share is not connected on the Mac, so takes cannot be delivered yet.</div>}
       {(st.takes ?? []).filter((t) => t.state !== 'done' || t.video === job).slice(0, 4).map((t) => (
@@ -218,7 +223,7 @@ function StationBar({ st, job, press }: { st: Station; job: string; press: (cmd:
           {t.note && <span className="min-w-0 truncate text-warn">{t.note}</span>}
           {t.state === 'waiting' && (
             <>
-              <button className="text-accent hover:underline" onClick={() => press('retry', t.id)}>Try again</button>
+              <button className="text-accent hover:underline" onClick={() => press('retry', t.id)}>Export this take</button>
               <button className="text-accent hover:underline" onClick={() => press('sound_only', t.id)}>Voice only</button>
             </>
           )}
@@ -420,6 +425,15 @@ export function Film() {
           {onTablet && script.data && <Mirror script={script.data} screen={screen!} onSeek={(to) => void send('seek', to)} />}
         </div>
       )}
+      <Figure
+        desk="film"
+        who="director"
+        name="Director"
+        job={job || undefined}
+        about={job ? (open.find((j) => j.id === job)?.title ?? job) : 'Choose a folder first'}
+        hello={job ? 'I have this video in front of me. Ask what is left to film, how to say a line, or have me look at a take.' : 'Choose the video folder at the top, then I know what we are filming.'}
+        options={job ? ['What is left to film?', 'What order is quickest to shoot?', 'Look at my last take', 'Make this line easier to say: …'] : []}
+      />
     </>
   )
 }

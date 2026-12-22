@@ -87,11 +87,13 @@ def station(tmp_path, monkeypatch):
     (tmp_path / "eos.json").write_text('{"state": "blocked", "says": "No card."}')
     monkeypatch.setenv("FILM_EOS", str(eos))
     cam = fs.Camera()
+    monkeypatch.setattr(cam, "plugged", lambda: None)           # whatever is on this computer's USB is not part of the test
     st = fs.Station(s, tmp_path / "takes", cam, tmp_path / "vol")
     fake = tmp_path / "film_mic"                                # talks like the real helper
     fake.write_text("#!/bin/sh\necho started\necho 'level -20.5 -12.0'\n[ -n \"$3\" ] && echo x > \"$3\"\nread stop\necho finished\n")
     fake.chmod(0o755)
     monkeypatch.setenv("FILM_MIC", str(fake))
+    monkeypatch.setattr(fs, "microphones", lambda: ["fake"])    # the microphone is plugged in
     return st, videos
 
 
@@ -119,7 +121,8 @@ def test_record_then_card_gives_one_video_on_the_share(made, tmp_path, monkeypat
     got = st.load(take["id"])
     assert got["state"] == "done" and [d["clip"] for d in got["done"]] == ["G1.MP4"]
     files = [p.name for p in (videos / "20260101_Test" / "recordings").iterdir()]
-    assert files == [f"{take['id']} G1.mov"]
+    assert sorted(files) == [f"{take['id']} G1.mov", f"{take['id']} mic.wav"]      # the voice by itself goes along
+    assert [p.name for p in st.folder(take["id"]).iterdir()] == ["take.json"]       # no working copies stay on the Mac
     assert len(list(dcim.iterdir())) == 3                       # the card is untouched
 
 
@@ -234,3 +237,31 @@ def test_a_script_from_the_video_folder_goes_to_the_prompter_once(tmp_path, monk
     assert [c[1] for c in calls if c[0] == "/command"] == [{"cmd": "load", "source": "upload:abc"}] * 2
     with pytest.raises(ValueError):
         st.send_script("file:../../secret.txt")
+
+
+def test_record_is_refused_until_the_microphone_and_the_camera_are_there(tmp_path, monkeypatch):
+    st, _ = station(tmp_path, monkeypatch)
+    monkeypatch.setattr(fs, "microphones", lambda: [])
+    assert st.blocked() == "fake is not connected."
+    with pytest.raises(RuntimeError, match="not connected"):
+        st.start()
+    monkeypatch.setattr(fs, "microphones", lambda: ["fake"])
+    st._mics = (0.0, [])
+    st.camera.state = "closed"                                  # EOS Utility does not see a camera
+    assert "camera is not connected" in st.blocked()
+    st.settings.set(steps={"camera": False})                    # filming without the camera step: the mic is enough
+    assert st.blocked() == ""
+
+
+def test_a_step_switched_off_is_left_out(made, tmp_path, monkeypatch):
+    st, videos = station(tmp_path, monkeypatch)
+    st.remote("step", "fetch=off")
+    assert st.status()["steps"] == {"camera": True, "fetch": False, "sync": True, "words": True}
+    monkeypatch.setattr(st, "work", lambda: None)
+    take = st.start()
+    st.stop()
+    monkeypatch.undo()
+    shutil.copy(made / "mic.wav", st.folder(take["id"]) / "mic.wav")
+    st.work()                                                   # no clip is waited for: the voice is the take
+    assert st.load(take["id"])["state"] == "done"
+    assert [p.name for p in (videos / "20260101_Test" / "recordings").iterdir()] == [f"{take['id']} voice.wav"]

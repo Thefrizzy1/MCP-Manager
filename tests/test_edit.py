@@ -195,3 +195,54 @@ def test_a_turn_that_finds_claude_signed_out_is_handed_back_and_said_once(monkey
     first = node.run_edit_turn(cfg, turn)
     assert first["again"] and "/login" in first["text"]
     assert node.run_edit_turn(cfg, turn)["text"] == ""                  # not repeated every minute
+
+
+def test_a_turn_cut_off_by_a_restart_ends_instead_of_showing_working_forever(tmp_path, monkeypatch):
+    call, _ = _tools(tmp_path, monkeypatch)
+    if not jobs.job_folder("20261201_Video"):
+        pytest.skip("the video root is not taken from YOUTUBE_ROOT here")
+    on = json.dumps({"installed": True, "running": True, "ready": True, "claude": True})
+    studio.edit_start(tmp_path, "20261201_Video", "macbook")
+    studio.add_task(tmp_path, "20261201_Video", "edit", "start", target="macbook")
+    first = json.loads(call("edit_next", machine="macbook", resolve_json=on))
+    # While the turn runs the node only says it is still there: nothing more is handed out.
+    studio.add_task(tmp_path, "20261201_Video", "edit", "and then this", target="macbook")
+    assert "task" not in json.loads(call("edit_next", machine="macbook", resolve_json=on, busy=True))
+    # The node restarts and asks again: the old turn is closed and said so, the next one starts.
+    nxt = json.loads(call("edit_next", machine="macbook", resolve_json=on))
+    assert nxt["task"]["id"] != first["task"]["id"]
+    assert "cut my last step off" in studio.thread(tmp_path, studio.edit_thread("20261201_Video"))[-1]["text"]
+    assert call("edit_report", task_id=first["task"]["id"], ok=True, text="late").startswith("Error")
+
+
+def test_each_desk_has_its_own_agent_and_its_own_thread_per_video(tmp_path):
+    studio.add_task(tmp_path, "channel", "desk_models", "what is queued?")
+    studio.add_task(tmp_path, "20261201_Video", "desk_film", "what is left?")
+    assert studio.next_task(tmp_path, ["manager"], "gpu") == {}                 # not the manager's
+    a = studio.next_task(tmp_path, ["workflow_maker", "director"], "gpu")
+    b = studio.next_task(tmp_path, ["workflow_maker", "director"], "gpu")
+    assert {a["agent"], b["agent"]} == {"workflow_maker", "director"}
+    assert studio.task_thread("desk_film", "20261201_Video") == "desk_film:20261201_Video"
+    assert studio.task_thread("chat", "20261201_Video") == "20261201_Video"      # the manager's is the video's own
+    assert studio.task_thread("edit", "20261201_Video") == studio.edit_thread("20261201_Video")
+
+
+def test_an_upload_is_found_by_the_length_of_the_export_when_the_names_differ():
+    ups = [{"id": "aaaaaaaaaaa", "title": "MiniMax H3 Has a New Speed King on 12GB VRAM", "published": "2026-12-05", "kind": "video", "duration": 795},
+           {"id": "bbbbbbbbbbb", "title": "Something Else Entirely About Cooking", "published": "2026-12-06", "kind": "video", "duration": 300}]
+    job = {"id": "20261202_the newest H3 video models", "start": "2026-12-02", "title": "the newest H3 video models", "pack": ""}
+    got = jobs.match_report([dict(job, lengths=[794.4, 120.0])], ups)[job["id"]]
+    assert got["video"]["id"] == "aaaaaaaaaaa" and got["reason"] == "length"
+    # No publish date, a date long after the folder, or a length that fits two uploads: no proof.
+    assert not jobs.match_report([dict(job, lengths=[794.4])], [dict(ups[0], published="")])[job["id"]]["video"]
+    assert not jobs.match_report([dict(job, lengths=[794.4])], [dict(ups[0], published="2027-03-01")])[job["id"]]["video"]
+    twins = [ups[0], dict(ups[1], duration=794)]
+    assert jobs.match_report([dict(job, lengths=[794.4], title="unrelated words here")], twins)[job["id"]]["reason"] != "length"
+
+
+def test_export_lengths_skip_camera_files_and_takes(tmp_path):
+    for name in ("G02A4046.MP4", "2026-12-15 15-53-40.mov", "Final cut.mp4", "small.mp4"):
+        (tmp_path / name).write_bytes(b"0" * (jobs._BIG_VIDEO if name != "small.mp4" else 10))
+    cache: dict = {}
+    assert jobs.export_lengths(tmp_path, cache, probe=lambda p: 612.3) == [612.3] and len(cache) == 1
+    assert jobs.export_lengths(tmp_path, cache, probe=lambda p: 1 / 0) == [612.3]       # measured once

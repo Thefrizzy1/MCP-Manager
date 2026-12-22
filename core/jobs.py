@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 from datetime import date, datetime
@@ -420,6 +422,55 @@ def _days(n: int) -> str:
     return "the same day" if n == 0 else f"{abs(n)} day{'s' if abs(n) != 1 else ''} {'after' if n > 0 else 'before'}"
 
 
+# ── how long a folder's finished video is ────────────────────────────────────
+_RAW_CLIP = re.compile(r"^(\d{4}-\d\d-\d\d \d\d-\d\d-\d\d|[A-Z0-9_]{3,5}\d{4})\b.*\.(mp4|mov)$", re.I)   # station takes, camera files
+_TITLE_WINDOW = 60         # days: beyond this only the folder's complete name in the title counts
+_LENGTH_SLACK = 1.5        # seconds an export may differ from what YouTube reports for it
+_LENGTH_WINDOW = 30        # days after the folder's start within which an equal length counts
+
+
+def _lengths_path(root: Path) -> Path:
+    return Path(root) / "data" / "jobs_lengths.json"
+
+
+def export_lengths(folder: Path, cache: dict, probe=None) -> list[float]:
+    """Seconds of each video in a folder that could be its export: the big video files at the top
+    of the folder and in ``upload``, camera clips and station takes left out. A video's length is
+    the one thing a working title cannot get wrong, so it finds the upload when the names differ.
+    ``cache`` maps "path|size|mtime" to seconds, so a file is measured once."""
+    if probe is None:
+        if not shutil.which("ffprobe"):
+            return []
+
+        def probe(path: Path) -> float:
+            try:
+                out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                                     capture_output=True, text=True, timeout=30).stdout
+                return float(out.strip() or 0)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                return 0.0
+    found: list[tuple[int, Path, str]] = []
+    for d in (folder, folder / "upload"):
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            if not e.is_file() or Path(e.name).suffix.lower() not in (".mp4", ".mov") or not _visible(e.name) \
+                    or _RAW_CLIP.match(e.name):
+                continue
+            st = e.stat()
+            if st.st_size >= _BIG_VIDEO:
+                found.append((st.st_size, Path(e.path), f"{e.path}|{st.st_size}|{int(st.st_mtime)}"))
+    out = []
+    for _size, path, key in sorted(found, reverse=True)[:8]:
+        if key not in cache:
+            cache[key] = round(probe(path), 2)
+        if cache[key] > 20:
+            out.append(cache[key])
+    return out
+
+
 def match_report(candidates: list[dict], videos: list[dict]) -> dict[str, dict]:
     """Pair the channel's uploads with jobs, and say why. Each is used once.
 
@@ -434,7 +485,10 @@ def match_report(candidates: list[dict], videos: list[dict]) -> dict[str, dict]:
     1. A pin set by hand.
     2. A link in the folder's own files, unless the upload plainly belongs to
        another folder or is the wrong kind.
-    3. The title: the folder's distinctive words in the upload's title (or the
+    3. The length: a video file in the folder (``lengths``, in seconds) that is exactly as long
+       as one upload, published after the folder was started, when that pairing is the only
+       one possible for both. This finds a video whose final title is nothing like its folder.
+    4. The title: the folder's distinctive words in the upload's title (or the
        exact title as a line of the upload pack), published on or after the
        folder's start, and the best pair for both the folder and the upload by a
        clear margin. Anything less is no match; the candidates are listed.
@@ -502,6 +556,8 @@ def match_report(candidates: list[dict], videos: list[dict]) -> dict[str, dict]:
                 title_ok = False      # no date to check it against: only a complete name counts
             if title_ok and len(jt) == 1 and not (gap is not None and 0 <= gap <= 21):
                 title_ok = False      # one shared word needs the dates right on each other
+            if title_ok and gap is not None and gap > _TITLE_WINDOW and cov_f < 0.99:
+                title_ok = False      # shared words months apart: an old folder on the same subject, not this video
             if title_ok and short and not kind and cov_v < _MATCH_MIN:
                 title_ok = False      # a Short only takes a folder that is named like it
             pack_ok = pack == "exact" or (pack == "near" and gap is not None)
@@ -565,7 +621,43 @@ def match_report(candidates: list[dict], videos: list[dict]) -> dict[str, dict]:
             continue                  # another folder is named after this upload: the link is a mention
         take(jids[0], vid, "link", "A link to it is in this folder's files.")
 
-    # 3. Title and upload pack: mutual best, with a margin, until nothing changes.
+    # 3. The export in the folder is exactly as long as one upload. The folder's kind is not asked:
+    # a folder named "... shorts" can hold a long video about Shorts, and lengths do not lie.
+    fits: dict[str, dict[str, int]] = {}            # upload -> {job: days from folder start to publish}
+    for jid, c in open_jobs.items():
+        if jid in unlinked or not c.get("lengths"):
+            continue
+        try:
+            start = date.fromisoformat(c["start"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        for v in vids:
+            vdate, secs = vinfo[v["id"]][2], v.get("duration") or 0
+            # Without a publish date an equal length alone is not proof; nor is one far from the folder's date.
+            if v["id"] in used or not secs or not vdate or not -1 <= (vdate - start).days <= _LENGTH_WINDOW:
+                continue
+            if any(abs(float(n) - secs) <= _LENGTH_SLACK for n in c["lengths"]):
+                fits.setdefault(v["id"], {})[jid] = (vdate - start).days
+    per_job: dict[str, int] = {}
+    for by_job in fits.values():
+        for jid in by_job:
+            per_job[jid] = per_job.get(jid, 0) + 1
+    for vid, by_job in sorted(fits.items(), key=lambda kv: len(kv[1])):
+        # A folder whose video is as long as two uploads (a run of Shorts) proves nothing by length.
+        live = {j: g for j, g in by_job.items() if j in open_jobs and per_job[j] == 1}
+        if not live:
+            continue
+        if len(live) > 1:
+            # The same export copied into two folders: only the folder named like the upload may take it.
+            named = [j for j in live if pairs.get(j, {}).get(vid, {}).get("cov_f", 0.0) >= 0.3]
+            if len(named) != 1:
+                continue
+            live = {named[0]: live[named[0]]}
+        jid = next(iter(live))
+        m, sec = divmod(int(by_id[vid]["duration"]), 60)
+        take(jid, vid, "length", f"A video in this folder is exactly as long as it ({m}:{sec:02d}).")
+
+    # 4. Title and upload pack: mutual best, with a margin, until nothing changes.
     def best(scores: list[tuple[float, str]]) -> str | None:
         scores.sort(reverse=True)
         if not scores:
@@ -619,6 +711,9 @@ def _match_report(root: Path, dirs: dict[str, tuple[Path, str]], state: dict | N
     videos = load_uploads(root)["videos"]
     state = load_state(root) if state is None else state
     cands = []
+    measured = read_json(_lengths_path(root), {})
+    measured = measured if isinstance(measured, dict) else {}
+    before = len(measured)
     for name, (path, _where) in dirs.items():
         m = _JOB_RE.match(name)
         if not m:
@@ -637,7 +732,10 @@ def _match_report(root: Path, dirs: dict[str, tuple[Path, str]], state: dict | N
         pack = _pack_text(path) if videos else ""
         cands.append({"id": name, "start": start, "title": m[4].replace("_", " "), "pack": pack,
                       "pin": pin, "links": folder_links(path, pack) if videos and pin != "none" and not pin else [],
-                      "kind": _folder_kind(name, str(st.get("label") or ""))})
+                      "kind": _folder_kind(name, str(st.get("label") or "")),
+                      "lengths": export_lengths(path, measured) if videos and not pin else []})
+    if len(measured) != before:
+        write_json(_lengths_path(root), measured)
     return match_report(cands, videos) if cands else {}
 
 

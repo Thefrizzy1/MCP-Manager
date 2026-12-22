@@ -22,10 +22,19 @@ export const SHORT: Record<string, string> = {
 
 const COL = 320 // room per machine
 const SEAT = 92 // room per robot
-const PAD = 64
-const MACH_H = 238 // machine, its name and its meters
+const MACH_H = 264 // machine, its name, its meters and what it is ready for
 const WORK_ROW = 146 // a row of working robots (badge above the head)
 const REST_ROW = 112 // a row of waiting robots
+/** Where agents wait when they have no work: each team has its own room. */
+const ROOMS: { label: string; ids: string[] }[] = [
+  { label: 'CONFERENCE ROOM', ids: ['manager'] },
+  { label: 'RESEARCH', ids: ['researcher', 'writer'] },
+  { label: 'EDITOR DEN', ids: ['editor', 'motion'] },
+  { label: 'SOCIAL MEDIA HUB', ids: ['thumbnail', 'shorts', 'publisher'] },
+  { label: 'WORKFLOW LAB', ids: ['workflow_maker', 'workflow_manager'] },
+]
+const ROOM_GAP = 14
+const READY_TONE = { ready: 'var(--ok)', off: 'var(--warn)', missing: 'var(--ink-3)' } as const
 const GRAY: [string, string, string] = ['#888780', '#444441', '#B4B2A9']
 const SPEED = 150 // floor units per second while walking
 
@@ -113,6 +122,27 @@ function MachineBlock({ m, cx, working, onOpen }: { m: Machine; cx: number; work
           )
         })}
       </g>
+      {(() => {
+        // What it is ready for, as small pills: green = now, amber = set up but not on, grey = missing.
+        const pills = (m.ready ?? []).map((r) => ({ ...r, w: r.label.length * 5.6 + 20 }))
+        const total = pills.reduce((a, p) => a + p.w + 5, -5)
+        let x = cx - total / 2
+        return pills.map((p) => {
+          const at = x
+          x += p.w + 5
+          const tone = READY_TONE[p.state]
+          return (
+            <g key={p.id} opacity={m.online || p.state !== 'ready' ? 1 : 0.6}>
+              <title>{`${p.label}: ${p.state === 'ready' ? 'ready' : p.state === 'off' ? 'not on right now' : 'not set up'}${p.note ? `. ${p.note}` : ''}`}</title>
+              <rect x={at} y={238} width={p.w} height={17} rx={8.5} fill={tone} fillOpacity={0.12} stroke={tone} strokeOpacity={0.55} />
+              <circle cx={at + 9} cy={246.5} r={3} fill={tone} />
+              <text x={at + 16} y={250} style={{ fill: 'var(--ink)', fontSize: 10 }}>
+                {p.label}
+              </text>
+            </g>
+          )
+        })
+      })()}
     </g>
   )
 }
@@ -178,35 +208,6 @@ function Robot({ w, x, y, activity, status, onOpen, onGrab, lifted }: { w: Worke
   )
 }
 
-/** A potted plant, for the lounge. */
-function Plant({ x, y }: { x: number; y: number }) {
-  const rows = ['..G..', '.GGG.', 'GGLGG', '.GGG.', '..S..', '.PPP.', '.PPP.']
-  return (
-    <g shapeRendering="crispEdges" aria-hidden="true">
-      {rows.flatMap((r, ry) =>
-        r.split('').map((ch, rx) =>
-          ch === '.' ? null : <rect key={`${rx}-${ry}`} x={x + rx * 5} y={y + ry * 5} width={5} height={5} fill={ch === 'G' ? '#639922' : ch === 'L' ? '#97C459' : ch === 'S' ? '#27500A' : '#BA7517'} />,
-        ),
-      )}
-    </g>
-  )
-}
-
-/** A water cooler, where idle robots gather. */
-function Cooler({ x, y }: { x: number; y: number }) {
-  return (
-    <g shapeRendering="crispEdges" aria-hidden="true">
-      <rect x={x + 4} y={y} width={12} height={14} fill="#85B7EB" />
-      <rect x={x + 6} y={y + 3} width={3} height={3} fill="#F1EFE8" className="px-led on" />
-      <rect x={x} y={y + 14} width={20} height={22} fill="#B4B2A9" />
-      <rect x={x + 3} y={y + 19} width={4} height={3} fill="#378ADD" />
-      <rect x={x + 13} y={y + 19} width={4} height={3} fill="#E24B4A" />
-      <rect x={x} y={y + 36} width={4} height={4} fill="#444441" />
-      <rect x={x + 16} y={y + 36} width={4} height={4} fill="#444441" />
-    </g>
-  )
-}
-
 export function Floor({ data, onMachine, onWorker, onDropEditor }: { data: Data; onMachine: (id: string) => void; onWorker: (id: string) => void; onDropEditor?: (m: Machine | null) => void }) {
   const { machines, workers } = data
   // Carrying the editor: where the pointer is on the floor, once it has moved far enough to be a drag.
@@ -226,23 +227,36 @@ export function Floor({ data, onMachine, onWorker, onDropEditor }: { data: Data;
   const teams = machines.map((m) => workers.filter((w) => deskOf(w) === m.id))
 
   const n = Math.max(1, machines.length)
-  const width = Math.max(n * COL, Math.min(workers.length, 10) * SEAT + PAD * 2, 760)
+  const width = Math.max(n * COL, workers.length * SEAT + (ROOMS.length - 1) * ROOM_GAP + ROOMS.length * 20 + 20, 760)
   const colW = width / n
   const perDesk = Math.max(1, Math.min(3, Math.floor((colW - 24) / SEAT)))
   const workRows = Math.max(1, ...teams.map((t) => Math.ceil(t.length / perDesk)))
   const matTop = MACH_H + 4
   const matH = workRows * WORK_ROW + 4
   const loungeTop = matTop + matH + 20
-  const perRest = Math.max(1, Math.floor((width - PAD * 2) / SEAT))
-  const restRows = Math.max(1, Math.ceil(workers.length / perRest))
-  const loungeH = 30 + restRows * REST_ROW
+  // Rooms side by side, each as wide as its team; an agent nobody placed gets the last room.
+  const known = new Set(ROOMS.flatMap((r) => r.ids))
+  const rooms = ROOMS.map((r, k) => ({
+    label: r.label,
+    who: workers.filter((w) => r.ids.includes(w.id) || (k === ROOMS.length - 1 && !known.has(w.id))),
+  })).filter((r) => r.who.length)
+  const roomW = (n: number) => Math.max(n * SEAT + 20, 128)
+  const roomsW = rooms.reduce((a, r) => a + roomW(r.who.length) + ROOM_GAP, -ROOM_GAP)
+  const loungeH = 30 + REST_ROW
   const height = loungeTop + loungeH + 10
+  let roomX = Math.max(10, (width - roomsW) / 2)
+  const placed = rooms.map((r) => {
+    const x = roomX
+    roomX += roomW(r.who.length) + ROOM_GAP
+    return { ...r, x, w: roomW(r.who.length) }
+  })
 
-  /** Every agent has its own seat in the lounge, so nobody shuffles when one leaves. */
+  /** Every agent has its own seat in its room, so nobody shuffles when one leaves. */
   const seat = (i: number) => {
-    const row = Math.floor(i / perRest)
-    const inRow = Math.min(perRest, workers.length - row * perRest)
-    return { x: width / 2 + ((i % perRest) - (inRow - 1) / 2) * SEAT, y: loungeTop + 30 + row * REST_ROW }
+    const w = workers[i]
+    const room = placed.find((r) => r.who.includes(w)) ?? placed[placed.length - 1]
+    const k = room.who.indexOf(w)
+    return { x: room.x + room.w / 2 + (k - (room.who.length - 1) / 2) * SEAT, y: loungeTop + 30 }
   }
   const spot = (w: Worker, i: number) => {
     const mi = machines.findIndex((m) => m.id === deskOf(w))
@@ -272,7 +286,7 @@ export function Floor({ data, onMachine, onWorker, onDropEditor }: { data: Data;
   return (
     <div className="w-full">
       <div className="overflow-x-auto">
-        <svg viewBox={`0 0 ${width} ${height}`} width="100%" style={{ minWidth: Math.min(width, 680), maxWidth: width * 1.3, margin: '0 auto', display: 'block' }} role="group" aria-label="Machines and the agents working at them" ref={svg} onPointerMove={move} onPointerUp={drop} onPointerCancel={drop} onPointerLeave={() => carry && drop()}>
+        <svg viewBox={`0 0 ${width} ${height}`} width="100%" style={{ minWidth: Math.min(width, 680), maxWidth: width * 1.3, margin: '0 auto', display: 'block' }} role="group" aria-label="Machines and the agents working at them" ref={svg} onPointerMove={move} onPointerUp={drop} onPointerCancel={drop} onPointerLeave={() => { grab.current = null; setCarry(null) }}>
           <defs>
             <clipPath id="bot-upper">
               <rect x={-40} y={-20} width={90} height={70} />
@@ -316,12 +330,14 @@ export function Floor({ data, onMachine, onWorker, onDropEditor }: { data: Data;
             )
           })}
 
-          <rect x={10} y={loungeTop} width={width - 20} height={loungeH} rx={12} style={{ fill: 'var(--surface-2)', stroke: 'var(--border)' }} strokeWidth={1} strokeDasharray="5 5" />
-          <text x={24} y={loungeTop + 18} style={{ fill: 'var(--ink-3)', fontSize: 11, fontWeight: 600, letterSpacing: '0.06em' }}>
-            LOUNGE · WAITING FOR WORK
-          </text>
-          <Plant x={16} y={loungeTop + loungeH - 42} />
-          <Cooler x={width - 38} y={loungeTop + loungeH - 48} />
+          {placed.map((r) => (
+            <g key={r.label}>
+              <rect x={r.x} y={loungeTop} width={r.w} height={loungeH} rx={12} style={{ fill: 'var(--surface-2)', stroke: 'var(--border)' }} strokeWidth={1} strokeDasharray="5 5" />
+              <text x={r.x + r.w / 2} y={loungeTop + 17} textAnchor="middle" style={{ fill: 'var(--ink-3)', fontSize: 10, fontWeight: 600, letterSpacing: '0.06em' }}>
+                {r.label}
+              </text>
+            </g>
+          ))}
           {workers.map((w, i) => {
             const s = seat(i)
             return <ellipse key={w.id} cx={s.x - 3} cy={s.y + 61} rx={28} ry={5} style={{ fill: 'var(--border)' }} opacity={0.7} />

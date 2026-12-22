@@ -30,7 +30,7 @@ COMMON = ("jobs_get jobs_board jobs_read_doc jobs_write_doc library_list library
           "worker_report").split()
 WEB = "web_search web_fetch web_read exa_search".split()
 TOOLS = {
-    "manager": COMMON + "studio_delegate jobs_update calendar_add_event calendar_events lab_list".split(),
+    "manager": COMMON + "studio_delegate studio_new_video jobs_update calendar_add_event calendar_events lab_list".split(),
     "researcher": COMMON + WEB + ("youtube_search youtube_video youtube_watch youtube_transcript youtube_comments "
                                   "reddit_search reddit_post_comments huggingface_model_info huggingface_search_models "
                                   "github_repo_info trend_radar_candidate trend_radar_list").split(),
@@ -40,9 +40,13 @@ TOOLS = {
     "thumbnail": COMMON + "studio_view_image thumbnail_render jobs_video_frames youtube_search youtube_video trend_radar_title_research".split(),
     "shorts": COMMON + "studio_view_image youtube_transcript youtube_video youtube_comments".split(),
     "publisher": COMMON + "youtube_video youtube_keywords youtube_search trend_radar_title_research".split(),
+    # The figures you talk to on a page. They answer, look things up and queue work; they do not produce.
+    "workflow_maker": COMMON + WEB + ("lab_list lab_queue node_queue_job machine_report huggingface_model_info "
+                                      "huggingface_search_models trend_radar_list trend_radar_candidate studio_delegate").split(),
+    "director": COMMON + "studio_view_image jobs_video_frames studio_delegate".split(),
 }
 TIMEOUT_MIN = {"manager": 12, "researcher": 35, "writer": 30, "editor": 25, "motion": 20,
-               "thumbnail": 35, "shorts": 25, "publisher": 20}
+               "thumbnail": 35, "shorts": 25, "publisher": 20, "workflow_maker": 12, "director": 10}
 MODEL_FLAG = {"opus": "opus", "sonnet": "sonnet", "haiku": "haiku", "fable": ""}
 # What each kind of task asks for, appended to the agent's brief.
 ASK = {
@@ -58,6 +62,8 @@ ASK = {
     # Hands-on turns in DaVinci run on the computer the editor was dropped on (node/plutus_node.py),
     # never here: they are pinned to that machine, so this dispatcher is not handed one.
     "edit": "Carry on with the cut in DaVinci Resolve as your brief describes.",
+    "desk_models": "The owner is talking to you on the Models page. Answer the last message as your brief describes.",
+    "desk_film": "The owner is talking to you on the Film page, about to film or filming. Answer the last message as your brief describes.",
 }
 
 

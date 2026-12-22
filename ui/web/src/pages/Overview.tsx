@@ -192,6 +192,21 @@ function MachineDetail({ m, post }: { m: Machine; post: (path: string, body: unk
           ))}
         </ul>
       )}
+      {m.ready && m.ready.length > 0 && (
+        <div>
+          <div className="mb-1 text-[12px] font-semibold uppercase tracking-wide text-ink-3">Ready for</div>
+          <ul className="space-y-1 text-ink">
+            {m.ready.map((r) => (
+              <li key={r.id} className="flex items-start gap-2">
+                <span className="mt-[6px] h-2 w-2 shrink-0 rounded-full" style={{ background: r.state === 'ready' ? 'var(--ok)' : r.state === 'off' ? 'var(--warn)' : 'var(--border-strong)' }} />
+                <span>
+                  {r.label} <span className="text-[11.5px] text-ink-3">· {r.state === 'ready' ? 'ready' : r.state === 'off' ? 'not right now' : 'not set up'}{r.note ? ` · ${r.note}` : ''}</span>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {m.can && m.can.length > 0 && (
         <div>
           <div className="mb-1 text-[12px] font-semibold uppercase tracking-wide text-ink-3">Can do</div>

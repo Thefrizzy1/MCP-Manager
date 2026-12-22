@@ -19,7 +19,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 LOG = "edit/EDIT LOG.md"
 # What an edit session may call on the plutus server. DaVinci's own tools come from the computer.
 SESSION_TOOLS = ("jobs_get jobs_read_doc jobs_write_doc library_list library_read studio_view_image "
-                 "jobs_video_frames edit_say edit_log").split()
+                 "jobs_video_frames edit_say edit_log studio_delegate studio_tasks").split()
 
 
 def edit_prompt(task: dict, edit: dict, root: Path = _ROOT) -> str:
@@ -50,6 +50,7 @@ def register_edit_tools(mcp: FastMCP, *, allow: "set[str] | None" = None):
         machine: str = Field(..., description="Id of the machine asking")
         resolve_json: str = Field(default="", max_length=1000, description=(
             "JSON: installed, running, ready (the editor can reach DaVinci now), claude (a signed-in Claude is here), why"))
+        busy: bool = Field(default=False, description="true = a turn is running here right now: only take note of the state, hand out nothing")
 
     @mcp.tool(name="edit_next", annotations={"readOnlyHint": False, "destructiveHint": False})
     async def edit_next(params: NextInput) -> str:
@@ -67,8 +68,11 @@ def register_edit_tools(mcp: FastMCP, *, allow: "set[str] | None" = None):
         edit = studio.edit_open(_ROOT)
         mine = bool(edit) and edit["machine"] == mid
         out: dict = {"open": mine, "waiting": 0}
-        if not mine:
+        if not mine or params.busy:
             return json.dumps(out)
+        if studio.edit_cut_off(_ROOT, edit["job"], mid):
+            studio.post(_ROOT, studio.edit_thread(edit["job"]), "system",
+                        "Something cut my last step off (this computer restarted or lost the connection). Tell me what to do next.", "editor")
         out["waiting"] = sum(1 for t in studio.tasks(_ROOT, edit["job"], open_only=True)
                              if t["kind"] == "edit" and t["status"] == "queued")
         if not (state["ready"] and state["claude"]) or not out["waiting"]:
@@ -92,6 +96,8 @@ def register_edit_tools(mcp: FastMCP, *, allow: "set[str] | None" = None):
     @mcp.tool(name="edit_report", annotations={"readOnlyHint": False, "destructiveHint": False})
     async def edit_report(params: ReportInput) -> str:
         """Node: the editor's turn ended. Its answer (or the error) goes into the edit's chat."""
+        if not any(t["id"] == params.task_id and t["kind"] == "edit" for t in studio.tasks(_ROOT, open_only=True)):
+            return "Error: no open edit turn with that id"
         try:
             t = studio.finish_task(_ROOT, params.task_id, "queued" if params.again else "done" if params.ok else "failed",
                                    params.text if params.ok else "", "" if params.ok else params.text[:900])

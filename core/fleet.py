@@ -203,6 +203,10 @@ def report_machine(root: Path, machine_id: str, specs: dict | None = None, doing
         keep = ("cpu", "cores", "ram_gb", "gpu", "vram_gb", "gpu_util", "vram_used_gb",
                 "disk_free_gb", "disk_total_gb", "os", "load", "mac", "boot_ts")
         row["specs"] = {k: specs[k] for k in keep if k in specs}
+        if isinstance(specs.get("ready"), list):        # what it can do right now: [{id, label, state, note}]
+            row["ready"] = [{"id": str(r.get("id", ""))[:20], "label": str(r.get("label", ""))[:24],
+                             "state": r.get("state") if r.get("state") in ("ready", "off", "missing") else "off",
+                             "note": str(r.get("note", ""))[:160]} for r in specs["ready"][:8] if isinstance(r, dict)]
         if specs.get("mac"):
             row["mac"] = str(specs["mac"])[:17]      # remembered while it is off, to wake it
     row.update(doing=(doing or "").strip()[:200], next=(next_up or "").strip()[:200], seen=int(time.time()))
@@ -314,6 +318,13 @@ def machines(root: Path, self_disk: str = "/") -> list[dict]:
             fresh = now - r["resolve"].get("ts", 0) < RESOLVE_FRESH
             r["resolve"] = dict(r["resolve"], running=fresh and r["resolve"]["running"],
                                 ready=fresh and r["resolve"]["ready"], fresh=fresh)
+            # It reports this every few seconds, so silence means the lid is shut: no need to wait the long
+            # window. Only while that is how it reports: a machine that stopped hosting the editor is judged
+            # by its ordinary reports again.
+            if r["resolve"].get("ts", 0) >= r.get("seen", 0) - 120:
+                r["online"] = r["online"] and fresh
+        if not r["online"] and r.get("ready"):   # what it could do stays listed; nothing is ready while it is off
+            r["ready"] = [dict(x, state="off" if x["state"] == "ready" else x["state"]) for x in r["ready"]]
         rows.append(r)
     return rows
 

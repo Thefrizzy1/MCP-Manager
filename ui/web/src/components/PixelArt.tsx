@@ -18,6 +18,7 @@ const PROPS: Record<string, [number, number, string][]> = {
   thumbnail: [[5, 9, 'DDDDD'], [6, 9, 'DTTED'], [7, 9, 'DTETD'], [8, 9, 'DETTD'], [9, 9, 'DDDDD']], // picture frame
   shorts: [[4, 10, 'DDD'], [5, 10, 'DTD'], [6, 10, 'DED'], [7, 10, 'DTD'], [8, 10, 'DTD'], [9, 10, 'DDD']], // phone, upright
   publisher: [[5, 11, 'TT'], [6, 9, 'TTTT'], [7, 9, 'TTTT'], [8, 11, 'TT'], [6, 13, 'E'], [7, 13, 'E']], // megaphone
+  director: [[1, 1, 'DDDDDDDD'], [0, 2, 'DDDDDD'], [5, 9, 'DDDD'], [6, 9, 'DTTDE'], [7, 9, 'DTTDE'], [8, 9, 'DDDD'], [9, 10, 'D.D']], // cap, camera on a stand
 }
 /** body, dark, light tint per worker */
 export const WORKER_RAMP: Record<string, [string, string, string]> = {
@@ -31,6 +32,7 @@ export const WORKER_RAMP: Record<string, [string, string, string]> = {
   thumbnail: ['#C9A227', '#6B5410', '#EBD46A'],
   shorts: ['#2AA7B8', '#0E4F58', '#7FD3DE'],
   publisher: ['#1D9E75', '#085041', '#5DCAA5'],
+  director: ['#8A6FD1', '#3F2E7A', '#C3B3F0'],
 }
 const GRAY: [string, string, string] = ['#888780', '#444441', '#B4B2A9']
 
